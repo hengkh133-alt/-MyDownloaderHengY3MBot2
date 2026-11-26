@@ -117,7 +117,7 @@ def build_quality_keyboard() -> types.InlineKeyboardMarkup:
     btn_360 = types.InlineKeyboardButton("🎬 360p", callback_data="dl:360")
     btn_720 = types.InlineKeyboardButton("🎬 720p", callback_data="dl:720")
     btn_1080 = types.InlineKeyboardButton("🎬 1080p", callback_data="dl:1080")
-    btn_mp3 = types.InlineKeyboardButton("🎵 Audio (MP3)", callback_data="dl:mp3")
+    btn_mp3 = types.InlineKeyboardButton("🎵 សំឡេង (MP3)", callback_data="dl:mp3")
 
     markup.row(btn_360, btn_720, btn_1080)
     markup.row(btn_mp3)
@@ -208,7 +208,7 @@ def process_download(
         safe_edit_message(
             chat_id,
             status_message_id,
-            "⏳ <b>Downloading and processing your media...</b>",
+            "⏳ <b>កំពុងទាញយក និងដំណើរការ...</b>",
         )
 
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -234,7 +234,7 @@ def process_download(
         safe_edit_message(
             chat_id,
             status_message_id,
-            "📤 <b>Uploading to Telegram...</b>",
+            "📤 <b>កំពុងផ្ញើទៅកាន់ Telegram...</b>",
         )
 
         with open(file_path, "rb") as media_file:
@@ -268,10 +268,10 @@ def process_download(
         safe_edit_message(
             chat_id,
             status_message_id,
-            "⚠️ <b>File Too Large (50MB Limit)</b>\n\n"
-            "Telegram bots can only send files up to <b>50 MB</b>.\n"
-            "Please try selecting a lower resolution (e.g., <b>360p</b> or <b>720p</b>) "
-            "or choose <b>🎵 Audio (MP3)</b>.",
+            "⚠️ <b>ឯកសារមានទំហំធំពេក (លើសកំណត់ 50MB)</b>\n\n"
+            "Telegram Bot អាចផ្ញើឯកសារបានត្រឹមតែ <b>50 MB</b> ប៉ុណ្ណោះ។\n"
+            "សូមជ្រើសរើសកម្រិតគុណភាពទាបជាងនេះ (ឧទាហរណ៍ <b>360p</b> ឬ <b>720p</b>) "
+            "ឬជ្រើសរើស <b>🎵 សំឡេង (MP3)</b>។",
         )
     except yt_dlp.utils.DownloadError as exc:
         err_msg = str(exc)
@@ -280,25 +280,25 @@ def process_download(
             safe_edit_message(
                 chat_id,
                 status_message_id,
-                "⚠️ <b>File Too Large (50MB Limit)</b>\n\n"
-                "This media exceeds Telegram's <b>50 MB</b> file size limit.\n"
-                "Please choose a lower resolution (e.g., <b>360p</b> or <b>720p</b>) "
-                "or <b>🎵 Audio (MP3)</b>.",
+                "⚠️ <b>ឯកសារមានទំហំធំពេក (លើសកំណត់ 50MB)</b>\n\n"
+                "ឯកសារនេះលើសពីកំណត់ទំហំ <b>50 MB</b> របស់ Telegram។\n"
+                "សូមជ្រើសរើសកម្រិតគុណភាពទាបជាងនេះ (ឧទាហរណ៍ <b>360p</b> ឬ <b>720p</b>) "
+                "ឬ <b>🎵 សំឡេង (MP3)</b>។",
             )
         else:
             safe_edit_message(
                 chat_id,
                 status_message_id,
-                "❌ <b>Download Failed</b>\n\n"
-                "Could not download this link. Please verify the URL is public and supported "
-                "(YouTube, Facebook, TikTok).",
+                "❌ <b>ទាញយកមិនបានសម្រេច</b>\n\n"
+                "មិនអាចទាញយកតំណភ្ជាប់នេះបានទេ។ សូមពិនិត្យមើលថា Link ជាសាធារណៈ និងគាំទ្រដោយប្រព័ន្ធ "
+                "(YouTube, Facebook, TikTok)។",
             )
     except Exception as exc:
         logger.exception("Unexpected error processing %s: %s", url, exc)
         safe_edit_message(
             chat_id,
             status_message_id,
-            "❌ <b>An unexpected error occurred.</b> Please try again later.",
+            "❌ <b>មានបញ្ហាមិនរំពឹងទុកបានកើតឡើង។</b> សូមព្យាយាមម្តងទៀតនៅពេលក្រោយ។",
         )
     finally:
         cleanup_files(unique_prefix)
@@ -334,7 +334,7 @@ def handle_url(message: types.Message) -> None:
     url = match.group(0).strip()
     sent = bot.reply_to(
         message,
-        "🔗 <b>Link detected!</b>\nSelect your preferred format below:",
+        "🔗 <b>រកឃើញតំណភ្ជាប់!</b>\nសូមជ្រើសរើសទម្រង់ដែលអ្នកចង់បានខាងក្រោម៖",
         reply_markup=build_quality_keyboard(),
     )
 
@@ -347,8 +347,8 @@ def handle_fallback(message: types.Message) -> None:
     """Prompt users who send non-URL text."""
     bot.reply_to(
         message,
-        "Please send a valid video URL starting with <code>http://</code> or <code>https://</code> "
-        "(YouTube, Facebook, or TikTok).",
+        "សូមផ្ញើតំណភ្ជាប់វីដេអូដែលត្រឹមត្រូវ ដែលចាប់ផ្តើមដោយ <code>http://</code> ឬ <code>https://</code> "
+        "(YouTube, Facebook ឬ TikTok)។",
     )
 
 
@@ -371,12 +371,12 @@ def handle_download_callback(call: types.CallbackQuery) -> None:
     if not url:
         bot.answer_callback_query(
             call.id,
-            "Session expired. Please send the link again.",
+            "ផុតកំណត់ហើយ។ សូមផ្ញើតំណភ្ជាប់ម្តងទៀត។",
             show_alert=True,
         )
         return
 
-    bot.answer_callback_query(call.id, "Starting download...")
+    bot.answer_callback_query(call.id, "កំពុងចាប់ផ្តើមទាញយក...")
     download_executor.submit(process_download, chat_id, message_id, url, mode)
 
 
