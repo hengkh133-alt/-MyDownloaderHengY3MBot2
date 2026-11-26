@@ -1,0 +1,19 @@
+# Secrets & Environment
+cookies.txt
+.env
+.venv/
+venv/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Temporary media files
+*.mp4
+*.mp3
+*.webm
+*.mkv
+*.m4a
+*.part
+*.ytdl
