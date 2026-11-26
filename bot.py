@@ -311,14 +311,15 @@ def process_download(
 def handle_start(message: types.Message) -> None:
     """Welcome message explaining how to use the bot."""
     welcome_text = (
-        "👋 <b>Welcome to the Media Downloader Bot!</b>\n\n"
-        "I can download videos and audio from <b>YouTube</b>, <b>Facebook</b>, and <b>TikTok</b>.\n\n"
-        "<b>How to use:</b>\n"
-        "1️⃣ Send me a valid link starting with <code>http://</code> or <code>https://</code>.\n"
-        "2️⃣ Choose your preferred video quality (<b>360p</b>, <b>720p</b>, <b>1080p</b>) "
-        "or <b>Audio (MP3)</b>.\n"
-        "3️⃣ Wait a moment while I process and send your file!\n\n"
-        "<i>Note: Telegram limits bot uploads to 50 MB. For longer videos, pick 360p, 720p, or MP3.</i>"
+        "👋 <b>សូមស្វាគមន៍មកកាន់ Snnheng Bot ទាញយកវីដេអូ និងសំឡេង!</b>\n\n"
+        "ខ្ញុំអាចជួយទាញយកវីដេអូ និងសំឡេងពី <b>YouTube</b>, <b>Facebook</b> និង <b>TikTok</b>។\n\n"
+        "<b>របៀបប្រើប្រាស់៖</b>\n"
+        "1️⃣ ផ្ញើតំណភ្ជាប់ (Link) ដែលត្រឹមត្រូវ ដែលចាប់ផ្តើមដោយ <code>http://</code> ឬ <code>https://</code> មកកាន់ខ្ញុំ។\n"
+        "2️⃣ ជ្រើសរើសកម្រិតគុណភាពវីដេអូដែលអ្នកចង់បាន (<b>360p</b>, <b>720p</b>, <b>1080p</b>) "
+        "ឬ <b>សំឡេង (MP3)</b>។\n"
+        "3️⃣ រង់ចាំមួយភ្លែត ខណៈពេលដែលខ្ញុំដំណើរការ និងផ្ញើឯកសារជូនអ្នក!\n\n"
+        "<i>ចំណាំ៖ Telegram កំណត់ទំហំឯកសារដែល Bot អាចផ្ញើបានត្រឹម 50 MB ប៉ុណ្ណោះ។ "
+        "សម្រាប់វីដេអូដែលមានរយៈពេលវែង សូមជ្រើសរើស 360p, 720p ឬ MP3។</i>"
     )
     bot.reply_to(message, welcome_text)
 
