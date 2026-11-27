@@ -181,7 +181,7 @@ def api_download():
     mode = str(data.get("mode") or "720")
     if not URL_REGEX.match(url):
         return jsonify({"error": "Invalid URL"}), 400
-    if mode not in {"360", "720", "1080", "mp3"}:
+    if mode not in VALID_DOWNLOAD_MODES:
         return jsonify({"error": "Invalid format mode"}), 400
     chat_id = int(user["id"])
     status_msg = bot.send_message(
@@ -415,16 +415,44 @@ def build_back_keyboard() -> types.ReplyKeyboardMarkup:
     return markup
 
 
-def build_quality_keyboard() -> types.InlineKeyboardMarkup:
-    """Build inline keyboard with MP4 quality options and MP3 audio option."""
-    markup = types.InlineKeyboardMarkup(row_width=3)
-    btn_360 = types.InlineKeyboardButton("🎬 360p", callback_data="dl:360")
-    btn_720 = types.InlineKeyboardButton("🎬 720p", callback_data="dl:720")
-    btn_1080 = types.InlineKeyboardButton("🎬 1080p", callback_data="dl:1080")
-    btn_mp3 = types.InlineKeyboardButton("🎵 សំឡេង (MP3)", callback_data="dl:mp3")
+VALID_DOWNLOAD_MODES = {
+    "360",
+    "720",
+    "1080",
+    "mp3",
+    "mp3_128",
+    "mp3_192",
+    "mp3_256",
+    "mp3_320",
+}
 
-    markup.row(btn_360, btn_720, btn_1080)
-    markup.row(btn_mp3)
+
+def _is_audio_mode(mode: str) -> bool:
+    """Return True if the requested download mode is an MP3 audio bitrate."""
+    return mode == "mp3" or mode.startswith("mp3_")
+
+
+def _mp3_bitrate(mode: str) -> str:
+    """Extract the preferred MP3 bitrate (kbps) for FFmpegExtractAudio."""
+    return mode.split("_", 1)[1] if mode.startswith("mp3_") else "192"
+
+
+def build_quality_keyboard() -> types.InlineKeyboardMarkup:
+    """Build inline keyboard with MP4 quality options and MP3 audio bitrates."""
+    markup = types.InlineKeyboardMarkup(row_width=3)
+    markup.row(
+        types.InlineKeyboardButton("🎬 360p", callback_data="dl:360"),
+        types.InlineKeyboardButton("🎬 720p", callback_data="dl:720"),
+        types.InlineKeyboardButton("🎬 1080p", callback_data="dl:1080"),
+    )
+    markup.row(
+        types.InlineKeyboardButton("🎵 MP3 128k", callback_data="dl:mp3_128"),
+        types.InlineKeyboardButton("🎵 MP3 192k", callback_data="dl:mp3_192"),
+    )
+    markup.row(
+        types.InlineKeyboardButton("🎵 MP3 256k", callback_data="dl:mp3_256"),
+        types.InlineKeyboardButton("🎵 MP3 320k", callback_data="dl:mp3_320"),
+    )
     return markup
 
 
@@ -559,7 +587,7 @@ def build_ydl_options(
         common_opts["cookiefile"] = cookie_file
         logger.debug("Using cookies from: %s", cookie_file)
 
-    if mode == "mp3":
+    if _is_audio_mode(mode):
         common_opts.update(
             {
                 "format": "bestaudio/best",
@@ -567,7 +595,7 @@ def build_ydl_options(
                     {
                         "key": "FFmpegExtractAudio",
                         "preferredcodec": "mp3",
-                        "preferredquality": "192",
+                        "preferredquality": _mp3_bitrate(mode),
                     }
                 ],
             }
@@ -610,7 +638,7 @@ def process_download(
 ) -> None:
     """Download media with yt-dlp, enforce 50MB limit, send to user, and clean up."""
     unique_prefix = f"download_{chat_id}_{status_message_id}"
-    expected_ext = "mp3" if mode == "mp3" else "mp4"
+    expected_ext = "mp3" if _is_audio_mode(mode) else "mp4"
     cookie_file = get_cookie_file(f"{unique_prefix}_cookies.txt")
 
     attempts: list[tuple[Optional[str], Optional[list[str]]]] = [(cookie_file, None)]
@@ -683,13 +711,14 @@ def process_download(
         )
 
         with open(file_path, "rb") as media_file:
-            if mode == "mp3":
+            if _is_audio_mode(mode):
+                bitrate = _mp3_bitrate(mode)
                 bot.send_chat_action(chat_id, "upload_audio")
                 bot.send_audio(
                     chat_id=chat_id,
                     audio=media_file,
                     title=title[:64],
-                    caption=f"🎵 <b>{telebot.util.escape(title)}</b>",
+                    caption=f"🎵 <b>{telebot.util.escape(title)}</b> (MP3 {bitrate}kbps)",
                     timeout=120,
                 )
             else:
