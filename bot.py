@@ -146,6 +146,7 @@ def build_ydl_options(mode: str, output_prefix: str) -> dict:
 
     if shutil.which("node"):
         common_opts["js_runtimes"] = {"node": {}}
+    common_opts["remote_components"] = ["ejs:github"]
 
     cookie_file = get_cookie_file()
     if cookie_file:
