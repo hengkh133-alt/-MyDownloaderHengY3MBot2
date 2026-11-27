@@ -2,6 +2,7 @@ import glob
 import logging
 import os
 import re
+import shutil
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
@@ -93,9 +94,16 @@ class FileTooLargeError(Exception):
 
 
 def get_cookie_file() -> Optional[str]:
-    """Return the first existing cookies.txt path, or None if not found."""
+    """Return a usable cookies.txt path, copying read-only Render secrets to /tmp."""
     for path in COOKIE_PATHS:
         if os.path.isfile(path) and os.path.getsize(path) > 0:
+            if path.startswith("/etc/secrets/"):
+                tmp_cookie = "/tmp/cookies.txt"
+                try:
+                    shutil.copyfile(path, tmp_cookie)
+                    return tmp_cookie
+                except OSError as exc:
+                    logger.warning("Could not copy %s to /tmp: %s", path, exc)
             return path
     return None
 
@@ -135,6 +143,9 @@ def build_ydl_options(mode: str, output_prefix: str) -> dict:
         "retries": 3,
         "fragment_retries": 3,
     }
+
+    if shutil.which("node"):
+        common_opts["js_runtimes"] = {"node": {}}
 
     cookie_file = get_cookie_file()
     if cookie_file:
@@ -284,6 +295,14 @@ def process_download(
                 "ឯកសារនេះលើសពីកំណត់ទំហំ <b>50 MB</b> របស់ Telegram។\n"
                 "សូមជ្រើសរើសកម្រិតគុណភាពទាបជាងនេះ (ឧទាហរណ៍ <b>360p</b> ឬ <b>720p</b>) "
                 "ឬ <b>🎵 សំឡេង (MP3)</b>។",
+            )
+        elif "not a bot" in err_msg.lower() or "confirm you" in err_msg.lower():
+            safe_edit_message(
+                chat_id,
+                status_message_id,
+                "⚠️ <b>YouTube Blocked Server IP (Bot Check)</b>\n\n"
+                "YouTube is requiring cookies on this cloud server.\n"
+                "Please add/update <code>cookies.txt</code> in Render <b>Environment → Secret Files</b>.",
             )
         else:
             safe_edit_message(
