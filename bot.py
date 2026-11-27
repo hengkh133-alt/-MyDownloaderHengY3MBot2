@@ -1,6 +1,10 @@
 import asyncio
 import base64
 import glob
+import hashlib
+import hmac
+import io
+import json
 import logging
 import os
 import re
@@ -8,13 +12,14 @@ import shutil
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
+from urllib.parse import parse_qsl
 
 import edge_tts
 import qrcode
 import requests
 import telebot
 import yt_dlp
-from flask import Flask
+from flask import Flask, jsonify, request, send_from_directory
 from google import genai
 from google.genai import types as genai_types
 from PIL import Image
@@ -59,6 +64,11 @@ GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = "gemini-2.5-flash"
 
 PORT = int(os.environ.get("PORT", 8080))
+WEBAPP_URL = (
+    os.environ.get("WEBAPP_URL", "").strip()
+    or os.environ.get("RENDER_EXTERNAL_URL", "").strip()
+    or "https://telegram-media-bot-ivkv.onrender.com"
+).rstrip("/")
 MAX_FILE_SIZE = 50 * 1024 * 1024  # 50 MB Telegram Bot API limit
 TELEGRAM_MAX_TEXT = 4000
 
@@ -125,6 +135,155 @@ app = Flask(__name__)
 def health_check() -> tuple[str, int]:
     """Health-check endpoint for Render/Koyeb and UptimeRobot."""
     return "Bot is running 24/7!", 200
+
+
+def verify_telegram_init_data(init_data: str) -> Optional[dict]:
+    """Validate Telegram WebApp initData signature and return parsed user dict."""
+    if not init_data:
+        return None
+    parsed = dict(parse_qsl(init_data, keep_blank_values=True))
+    received_hash = parsed.pop("hash", None)
+    if not received_hash:
+        return None
+    data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(parsed.items()))
+    secret_key = hmac.new(
+        b"WebAppData", BOT_TOKEN.encode("utf-8"), hashlib.sha256
+    ).digest()
+    computed_hash = hmac.new(
+        secret_key, data_check_string.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+    if not hmac.compare_digest(computed_hash, received_hash):
+        return None
+    user_raw = parsed.get("user")
+    if not user_raw:
+        return None
+    try:
+        return json.loads(user_raw)
+    except json.JSONDecodeError:
+        return None
+
+
+@app.route("/webapp", methods=["GET"])
+def serve_webapp():
+    """Serve the Telegram Mini App frontend."""
+    webapp_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "webapp")
+    return send_from_directory(webapp_dir, "index.html")
+
+
+@app.route("/api/download", methods=["POST"])
+def api_download():
+    """Queue a media download from the Mini App and deliver it to the user's Telegram chat."""
+    data = request.get_json(silent=True) or {}
+    user = verify_telegram_init_data(data.get("initData", ""))
+    if not user or "id" not in user:
+        return jsonify({"error": "Unauthorized Telegram session"}), 401
+    url = (data.get("url") or "").strip()
+    mode = str(data.get("mode") or "720")
+    if not URL_REGEX.match(url):
+        return jsonify({"error": "Invalid URL"}), 400
+    if mode not in {"360", "720", "1080", "mp3"}:
+        return jsonify({"error": "Invalid format mode"}), 400
+    chat_id = int(user["id"])
+    status_msg = bot.send_message(
+        chat_id,
+        f"⏳ <b>កំពុងទាញយកតាម Mini App ({mode})...</b>",
+    )
+    task_executor.submit(process_download, chat_id, status_msg.message_id, url, mode)
+    return jsonify({"message": "កំពុងទាញយក! ឯកសារនឹងផ្ញើចូលក្នុង Telegram Chat របស់អ្នក។"})
+
+
+@app.route("/api/ai", methods=["POST"])
+def api_ai():
+    """Run Gemini AI Chat or Translation directly for the Mini App."""
+    data = request.get_json(silent=True) or {}
+    user = verify_telegram_init_data(data.get("initData", ""))
+    if not user:
+        return jsonify({"error": "Unauthorized Telegram session"}), 401
+    text = (data.get("text") or "").strip()
+    mode = str(data.get("mode") or "ai_chat")
+    if not text:
+        return jsonify({"error": "Text is required"}), 400
+    client = get_gemini_client()
+    if client is None:
+        return jsonify({"error": "GEMINI_API_KEY is not configured"}), 503
+    if mode == "translate_km":
+        prompt = f"Translate accurately and naturally into Khmer:\n\n{text}"
+    elif mode == "translate_en":
+        prompt = f"Translate accurately and naturally into English:\n\n{text}"
+    else:
+        prompt = (
+            "You are a helpful bilingual assistant (Khmer and English). "
+            f"Reply in the same language:\n\n{text}"
+        )
+    try:
+        response = client.models.generate_content(model=GEMINI_MODEL, contents=prompt)
+        return jsonify({"result": (response.text or "").strip() or "No response"})
+    except Exception as exc:
+        logger.exception("Mini App AI error: %s", exc)
+        return jsonify({"error": "AI request failed"}), 500
+
+
+@app.route("/api/tts", methods=["POST"])
+def api_tts():
+    """Generate Edge-TTS MP3 from the Mini App and send it to the user's Telegram chat."""
+    data = request.get_json(silent=True) or {}
+    user = verify_telegram_init_data(data.get("initData", ""))
+    if not user or "id" not in user:
+        return jsonify({"error": "Unauthorized Telegram session"}), 401
+    text = (data.get("text") or "").strip()
+    voice = str(data.get("voice") or DEFAULT_TTS_VOICE)
+    if not text:
+        return jsonify({"error": "Text is required"}), 400
+    if voice not in TTS_VOICES:
+        voice = DEFAULT_TTS_VOICE
+    chat_id = int(user["id"])
+    status_msg = bot.send_message(chat_id, "🗣️ <b>កំពុងបង្កើតសំឡេង MP3 តាម Mini App...</b>")
+    task_executor.submit(process_text_to_voice, chat_id, status_msg.message_id, text, voice)
+    return jsonify({"message": "បានបញ្ជូន! សំឡេង MP3 នឹងផ្ញើចូលក្នុង Telegram Chat របស់អ្នក។"})
+
+
+@app.route("/api/qr", methods=["POST"])
+def api_qr():
+    """Generate a QR Code PNG data URL for the Mini App."""
+    data = request.get_json(silent=True) or {}
+    user = verify_telegram_init_data(data.get("initData", ""))
+    if not user:
+        return jsonify({"error": "Unauthorized Telegram session"}), 401
+    text = (data.get("text") or "").strip()
+    if not text:
+        return jsonify({"error": "Text is required"}), 400
+    qr = qrcode.QRCode(box_size=8, border=3)
+    qr.add_data(text)
+    qr.make(fit=True)
+    img = qr.make_image(fill_color="black", back_color="white")
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    return jsonify({"image": f"data:image/png;base64,{b64}"})
+
+
+@app.route("/api/shorten", methods=["POST"])
+def api_shorten():
+    """Shorten a URL via is.gd for the Mini App."""
+    data = request.get_json(silent=True) or {}
+    user = verify_telegram_init_data(data.get("initData", ""))
+    if not user:
+        return jsonify({"error": "Unauthorized Telegram session"}), 401
+    url = (data.get("url") or "").strip()
+    if not URL_REGEX.match(url):
+        return jsonify({"error": "Invalid URL"}), 400
+    try:
+        resp = requests.get(
+            "https://is.gd/create.php",
+            params={"format": "simple", "url": url},
+            timeout=10,
+        )
+        if resp.status_code == 200 and resp.text.startswith("http"):
+            return jsonify({"short_url": resp.text.strip()})
+        return jsonify({"error": "Could not shorten URL"}), 502
+    except Exception as exc:
+        logger.warning("Mini App shorten error: %s", exc)
+        return jsonify({"error": "Shorten service unavailable"}), 502
 
 
 def run_keep_alive() -> None:
@@ -981,6 +1140,23 @@ def handle_start(message: types.Message) -> None:
     send_main_menu(message.chat.id, reply_to_id=message.message_id)
 
 
+@bot.message_handler(commands=["app", "webapp"])
+def handle_webapp_command(message: types.Message) -> None:
+    """Send an inline button that launches the Telegram Mini App."""
+    markup = types.InlineKeyboardMarkup()
+    markup.add(
+        types.InlineKeyboardButton(
+            "📱 បើក Mini App (Open App)",
+            web_app=types.WebAppInfo(url=f"{WEBAPP_URL}/webapp"),
+        )
+    )
+    bot.reply_to(
+        message,
+        "⚡ <b>Snnheng Utility Mini App</b>\nចុចប៊ូតុងខាងក្រោមដើម្បីបើកកម្មវិធី៖",
+        reply_markup=markup,
+    )
+
+
 @bot.message_handler(
     func=lambda msg: bool(msg.text and msg.text.strip() in {BTN_BACK_MENU, BTN_HOME_MENU})
 )
@@ -1283,6 +1459,17 @@ if __name__ == "__main__":
 
     keep_alive_thread = threading.Thread(target=run_keep_alive, daemon=True)
     keep_alive_thread.start()
+
+    try:
+        bot.set_chat_menu_button(
+            menu_button=types.MenuButtonWebApp(
+                text="📱 Open App",
+                web_app=types.WebAppInfo(url=f"{WEBAPP_URL}/webapp"),
+            )
+        )
+        logger.info("Configured Telegram Mini App menu button: %s/webapp", WEBAPP_URL)
+    except Exception as exc:
+        logger.warning("Could not set chat menu button: %s", exc)
 
     logger.info("Starting Telegram bot polling...")
     bot.infinity_polling(timeout=60, long_polling_timeout=60)

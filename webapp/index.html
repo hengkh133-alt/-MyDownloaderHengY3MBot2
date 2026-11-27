@@ -1,0 +1,342 @@
+<!DOCTYPE html>
+<html lang="km">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Snnheng Utility Mini App</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    :root {
+      --bg: var(--tg-theme-bg-color, #0f172a);
+      --secondary-bg: var(--tg-theme-secondary-bg-color, #1e293b);
+      --text: var(--tg-theme-text-color, #f8fafc);
+      --hint: var(--tg-theme-hint-color, #94a3b8);
+      --btn: var(--tg-theme-button-color, #3b82f6);
+      --btn-text: var(--tg-theme-button-text-color, #ffffff);
+      --border: rgba(148, 163, 184, 0.22);
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 14px;
+      min-height: 100vh;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 14px;
+    }
+    .header h1 { font-size: 18px; font-weight: 700; }
+    .badge {
+      font-size: 11px;
+      padding: 4px 8px;
+      border-radius: 999px;
+      background: var(--secondary-bg);
+      color: var(--hint);
+      border: 1px solid var(--border);
+    }
+    .tabs {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 6px;
+      margin-bottom: 14px;
+    }
+    .tab-btn {
+      border: 1px solid var(--border);
+      background: var(--secondary-bg);
+      color: var(--text);
+      padding: 10px 4px;
+      border-radius: 10px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      text-align: center;
+    }
+    .tab-btn.active {
+      background: var(--btn);
+      color: var(--btn-text);
+      border-color: var(--btn);
+    }
+    .card {
+      background: var(--secondary-bg);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 14px;
+      display: none;
+    }
+    .card.active { display: block; }
+    .card h2 { font-size: 15px; margin-bottom: 10px; }
+    label {
+      display: block;
+      font-size: 12px;
+      color: var(--hint);
+      margin-bottom: 6px;
+      margin-top: 10px;
+    }
+    input, textarea, select {
+      width: 100%;
+      padding: 11px 12px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 14px;
+      outline: none;
+    }
+    textarea { min-height: 96px; resize: vertical; }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 8px;
+      margin-top: 12px;
+    }
+    .btn {
+      width: 100%;
+      padding: 12px;
+      border: none;
+      border-radius: 10px;
+      background: var(--btn);
+      color: var(--btn-text);
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+      margin-top: 12px;
+    }
+    .btn.secondary {
+      background: transparent;
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+    .btn:disabled { opacity: 0.6; cursor: not-allowed; }
+    .status {
+      margin-top: 12px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      font-size: 13px;
+      line-height: 1.45;
+      white-space: pre-wrap;
+      word-break: break-word;
+      display: none;
+    }
+    .status.show { display: block; }
+    .qr-preview {
+      margin-top: 12px;
+      text-align: center;
+      display: none;
+    }
+    .qr-preview.show { display: block; }
+    .qr-preview img {
+      max-width: 220px;
+      border-radius: 12px;
+      background: #fff;
+      padding: 8px;
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <h1>⚡ Snnheng Utility</h1>
+    <span class="badge" id="userBadge">Mini App</span>
+  </div>
+
+  <div class="tabs">
+    <button class="tab-btn active" onclick="switchTab('dl', this)">🎬 Video</button>
+    <button class="tab-btn" onclick="switchTab('ai', this)">🤖 AI</button>
+    <button class="tab-btn" onclick="switchTab('tts', this)">🗣️ Voice</button>
+    <button class="tab-btn" onclick="switchTab('qr', this)">🛠️ QR/Link</button>
+  </div>
+
+  <!-- Tab 1: Downloader -->
+  <div id="tab-dl" class="card active">
+    <h2>🎬 Download Video / MP3</h2>
+    <label for="dlUrl">តំណភ្ជាប់វីដេអូ (YouTube, Facebook, TikTok)</label>
+    <input id="dlUrl" type="url" placeholder="https://www.youtube.com/watch?v=..." />
+    <label for="dlMode">គុណភាព / ទម្រង់ (Quality / Format)</label>
+    <select id="dlMode">
+      <option value="720">🎬 720p (MP4)</option>
+      <option value="360">🎬 360p (MP4)</option>
+      <option value="1080">🎬 1080p (MP4)</option>
+      <option value="mp3">🎵 Audio (MP3 192kbps)</option>
+    </select>
+    <button class="btn" id="dlBtn" onclick="runDownload()">⬇️ ទាញយកទៅកាន់ Telegram</button>
+    <div id="dlStatus" class="status"></div>
+  </div>
+
+  <!-- Tab 2: AI Chat & Translate -->
+  <div id="tab-ai" class="card">
+    <h2>🤖 AI Chat & Translate</h2>
+    <label for="aiMode">មុខងារ (Mode)</label>
+    <select id="aiMode">
+      <option value="ai_chat">💬 AI Chat (សួរឆ្លើយ AI)</option>
+      <option value="translate_km">🇰🇭 Translate to Khmer</option>
+      <option value="translate_en">🇺🇸 Translate to English</option>
+    </select>
+    <label for="aiText">អត្ថបទ / សំណួរ (Text)</label>
+    <textarea id="aiText" placeholder="វាយសំណួរ ឬអត្ថបទនៅទីនេះ..."></textarea>
+    <button class="btn" id="aiBtn" onclick="runAI()">✨ ដំណើរការ AI</button>
+    <div id="aiStatus" class="status"></div>
+  </div>
+
+  <!-- Tab 3: Text to Voice -->
+  <div id="tab-tts" class="card">
+    <h2>🗣️ Text to Voice (MP3)</h2>
+    <label for="ttsVoice">ជ្រើសរើសសំឡេង (Voice)</label>
+    <select id="ttsVoice">
+      <option value="km-KH-PisethNeural">🇰🇭 ប្រុស (Khmer - Piseth)</option>
+      <option value="km-KH-SreymomNeural">🇰🇭 ស្រី (Khmer - Sreymom)</option>
+      <option value="en-US-AndrewNeural">🇺🇸 Male (English - Andrew)</option>
+      <option value="en-US-JennyNeural">🇺🇸 Female (English - Jenny)</option>
+    </select>
+    <label for="ttsText">អត្ថបទសម្រាប់អាន (Text)</label>
+    <textarea id="ttsText" placeholder="សរសេរអត្ថបទខ្មែរ ឬអង់គ្លេសនៅទីនេះ..."></textarea>
+    <button class="btn" id="ttsBtn" onclick="runTTS()">🔊 បង្កើត & ផ្ញើ MP3 ទៅ Telegram</button>
+    <div id="ttsStatus" class="status"></div>
+  </div>
+
+  <!-- Tab 4: QR & Short Link -->
+  <div id="tab-qr" class="card">
+    <h2>🛠️ QR Code & Short Link</h2>
+    <label for="qrText">តំណភ្ជាប់ ឬអត្ថបទ (URL / Text)</label>
+    <input id="qrText" type="text" placeholder="https://example.com ឬអត្ថបទ..." />
+    <div class="grid-2">
+      <button class="btn" id="qrBtn" onclick="runQR()">📱 Create QR</button>
+      <button class="btn secondary" id="shortBtn" onclick="runShorten()">🔗 Shorten Link</button>
+    </div>
+    <div id="qrStatus" class="status"></div>
+    <div id="qrPreview" class="qr-preview">
+      <img id="qrImg" alt="QR Code" />
+    </div>
+  </div>
+
+  <script>
+    const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+    if (tg) {
+      tg.ready();
+      tg.expand();
+      const user = tg.initDataUnsafe && tg.initDataUnsafe.user;
+      if (user && user.first_name) {
+        document.getElementById("userBadge").textContent = user.first_name;
+      }
+    }
+
+    function switchTab(name, btn) {
+      document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
+      document.querySelectorAll(".card").forEach(c => c.classList.remove("active"));
+      btn.classList.add("active");
+      document.getElementById("tab-" + name).classList.add("active");
+    }
+
+    function showStatus(id, text) {
+      const el = document.getElementById(id);
+      el.textContent = text;
+      el.classList.add("show");
+    }
+
+    async function postAPI(path, payload) {
+      const initData = tg ? tg.initData : "";
+      const res = await fetch(path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ initData, ...payload })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || "Request failed");
+      }
+      return data;
+    }
+
+    async function runDownload() {
+      const url = document.getElementById("dlUrl").value.trim();
+      const mode = document.getElementById("dlMode").value;
+      const btn = document.getElementById("dlBtn");
+      if (!url) return showStatus("dlStatus", "⚠️ សូមបញ្ចូលតំណភ្ជាប់វីដេអូជាមុនសិន។");
+      btn.disabled = true;
+      showStatus("dlStatus", "⏳ កំពុងបញ្ជូនសំណើទាញយកទៅកាន់ Telegram...");
+      try {
+        const data = await postAPI("/api/download", { url, mode });
+        showStatus("dlStatus", "✅ " + data.message);
+      } catch (err) {
+        showStatus("dlStatus", "❌ " + err.message);
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function runAI() {
+      const text = document.getElementById("aiText").value.trim();
+      const mode = document.getElementById("aiMode").value;
+      const btn = document.getElementById("aiBtn");
+      if (!text) return showStatus("aiStatus", "⚠️ សូមបញ្ចូលអត្ថបទជាមុនសិន។");
+      btn.disabled = true;
+      showStatus("aiStatus", "⏳ កំពុងគិត...");
+      try {
+        const data = await postAPI("/api/ai", { text, mode });
+        showStatus("aiStatus", data.result);
+      } catch (err) {
+        showStatus("aiStatus", "❌ " + err.message);
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function runTTS() {
+      const text = document.getElementById("ttsText").value.trim();
+      const voice = document.getElementById("ttsVoice").value;
+      const btn = document.getElementById("ttsBtn");
+      if (!text) return showStatus("ttsStatus", "⚠️ សូមបញ្ចូលអត្ថបទជាមុនសិន។");
+      btn.disabled = true;
+      showStatus("ttsStatus", "⏳ កំពុងបង្កើតសំឡេង MP3...");
+      try {
+        const data = await postAPI("/api/tts", { text, voice });
+        showStatus("ttsStatus", "✅ " + data.message);
+      } catch (err) {
+        showStatus("ttsStatus", "❌ " + err.message);
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function runQR() {
+      const text = document.getElementById("qrText").value.trim();
+      const btn = document.getElementById("qrBtn");
+      if (!text) return showStatus("qrStatus", "⚠️ សូមបញ្ចូលតំណភ្ជាប់ ឬអត្ថបទ។");
+      btn.disabled = true;
+      document.getElementById("qrPreview").classList.remove("show");
+      showStatus("qrStatus", "⏳ កំពុងបង្កើត QR Code...");
+      try {
+        const data = await postAPI("/api/qr", { text });
+        document.getElementById("qrImg").src = data.image;
+        document.getElementById("qrPreview").classList.add("show");
+        showStatus("qrStatus", "✅ បានបង្កើត QR Code រួចរាល់!");
+      } catch (err) {
+        showStatus("qrStatus", "❌ " + err.message);
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function runShorten() {
+      const url = document.getElementById("qrText").value.trim();
+      const btn = document.getElementById("shortBtn");
+      if (!url) return showStatus("qrStatus", "⚠️ សូមបញ្ចូលតំណភ្ជាប់ជាមុនសិន។");
+      btn.disabled = true;
+      document.getElementById("qrPreview").classList.remove("show");
+      showStatus("qrStatus", "⏳ កំពុងបង្រួម Link...");
+      try {
+        const data = await postAPI("/api/shorten", { url });
+        showStatus("qrStatus", "🔗 Short Link:\n" + data.short_url);
+      } catch (err) {
+        showStatus("qrStatus", "❌ " + err.message);
+      } finally {
+        btn.disabled = false;
+      }
+    }
+  </script>
+</body>
+</html>
