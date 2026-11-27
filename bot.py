@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import glob
 import logging
 import os
@@ -64,6 +65,10 @@ TELEGRAM_MAX_TEXT = 4000
 COOKIE_PATHS = (
     "/etc/secrets/cookies.txt",  # Render Secret Files
     os.path.join(os.getcwd(), "cookies.txt"),  # Local / private repo
+)
+PROXY_URL = (
+    os.environ.get("YTDLP_PROXY", "").strip()
+    or os.environ.get("PROXY_URL", "").strip()
 )
 
 URL_REGEX = re.compile(r"https?://[^\s]+", re.IGNORECASE)
@@ -303,22 +308,70 @@ def build_qr_short_submenu_keyboard() -> types.InlineKeyboardMarkup:
 # ---------------------------------------------------------------------------
 # Tool 1: Video / MP3 Downloader (yt-dlp + cookies.txt + 50MB limit)
 # ---------------------------------------------------------------------------
-def get_cookie_file() -> Optional[str]:
-    """Return a usable cookies.txt path, copying read-only Render secrets to /tmp."""
+def _decode_env_cookies() -> Optional[str]:
+    """Read cookies.txt content from YOUTUBE_COOKIES or COOKIES_TXT env var."""
+    raw = (
+        os.environ.get("YOUTUBE_COOKIES", "").strip()
+        or os.environ.get("COOKIES_TXT", "").strip()
+    )
+    if not raw:
+        return None
+    if "# Netscape HTTP Cookie File" not in raw and "\t" not in raw:
+        try:
+            decoded = base64.b64decode(raw).decode("utf-8", errors="replace").strip()
+            if "\t" in decoded or "# Netscape HTTP Cookie File" in decoded:
+                raw = decoded
+        except Exception:
+            pass
+    return raw if raw else None
+
+
+def get_cookie_file(dest_path: Optional[str] = None) -> Optional[str]:
+    """Return a writable cookies.txt path from Render secrets, local file, or env var."""
+    target = dest_path or "/tmp/cookies.txt"
     for path in COOKIE_PATHS:
         if os.path.isfile(path) and os.path.getsize(path) > 0:
-            if path.startswith("/etc/secrets/"):
-                tmp_cookie = "/tmp/cookies.txt"
+            if dest_path or path.startswith("/etc/secrets/"):
                 try:
-                    shutil.copyfile(path, tmp_cookie)
-                    return tmp_cookie
+                    shutil.copyfile(path, target)
+                    return target
                 except OSError as exc:
-                    logger.warning("Could not copy %s to /tmp: %s", path, exc)
+                    logger.warning("Could not copy %s to %s: %s", path, target, exc)
             return path
+
+    env_cookies = _decode_env_cookies()
+    if env_cookies:
+        try:
+            with open(target, "w", encoding="utf-8") as cookie_out:
+                cookie_out.write(env_cookies)
+                if not env_cookies.endswith("\n"):
+                    cookie_out.write("\n")
+            return target
+        except OSError as exc:
+            logger.warning("Could not write env cookies to %s: %s", target, exc)
     return None
 
 
-def build_ydl_options(mode: str, output_prefix: str) -> dict:
+def _is_bot_check_error(err_msg: str) -> bool:
+    """Return True when yt-dlp fails due to YouTube bot/cookie verification."""
+    lower = err_msg.lower()
+    return any(
+        marker in lower
+        for marker in (
+            "not a bot",
+            "confirm you",
+            "sign in to confirm",
+            "cookies are no longer valid",
+        )
+    )
+
+
+def build_ydl_options(
+    mode: str,
+    output_prefix: str,
+    cookie_file: Optional[str] = None,
+    player_clients: Optional[list[str]] = None,
+) -> dict:
     """Construct yt-dlp options for the requested video resolution or MP3 audio."""
     common_opts: dict = {
         "outtmpl": f"{output_prefix}.%(ext)s",
@@ -328,6 +381,7 @@ def build_ydl_options(mode: str, output_prefix: str) -> dict:
         "max_filesize": MAX_FILE_SIZE,
         "retries": 3,
         "fragment_retries": 3,
+        "socket_timeout": 30,
     }
 
     if shutil.which("deno"):
@@ -336,7 +390,12 @@ def build_ydl_options(mode: str, output_prefix: str) -> dict:
         common_opts["js_runtimes"] = {"node": {}}
     common_opts["remote_components"] = ["ejs:github"]
 
-    cookie_file = get_cookie_file()
+    if PROXY_URL:
+        common_opts["proxy"] = PROXY_URL
+
+    if player_clients:
+        common_opts["extractor_args"] = {"youtube": {"player_client": player_clients}}
+
     if cookie_file:
         common_opts["cookiefile"] = cookie_file
         logger.debug("Using cookies from: %s", cookie_file)
@@ -393,7 +452,15 @@ def process_download(
     """Download media with yt-dlp, enforce 50MB limit, send to user, and clean up."""
     unique_prefix = f"download_{chat_id}_{status_message_id}"
     expected_ext = "mp3" if mode == "mp3" else "mp4"
-    ydl_opts = build_ydl_options(mode, unique_prefix)
+    cookie_file = get_cookie_file(f"{unique_prefix}_cookies.txt")
+
+    attempts: list[tuple[Optional[str], Optional[list[str]]]] = [(cookie_file, None)]
+    if cookie_file:
+        attempts.append((cookie_file, ["web", "mweb"]))
+        attempts.append((None, ["tv_downgraded", "android_vr"]))
+    else:
+        attempts.append((None, ["android_vr", "tv_downgraded"]))
+        attempts.append((None, ["mweb"]))
 
     try:
         safe_edit_message(
@@ -402,8 +469,37 @@ def process_download(
             "⏳ <b>កំពុងទាញយក និងដំណើរការ...</b>",
         )
 
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
+        info = None
+        last_dl_error: Optional[yt_dlp.utils.DownloadError] = None
+        for idx, (attempt_cookie, attempt_clients) in enumerate(attempts):
+            ydl_opts = build_ydl_options(
+                mode,
+                unique_prefix,
+                cookie_file=attempt_cookie,
+                player_clients=attempt_clients,
+            )
+            try:
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(url, download=True)
+                last_dl_error = None
+                break
+            except yt_dlp.utils.DownloadError as exc:
+                last_dl_error = exc
+                err_msg = str(exc)
+                if "File is larger than max-filesize" in err_msg:
+                    raise
+                if idx + 1 < len(attempts):
+                    logger.warning(
+                        "yt-dlp attempt %d/%d failed for %s (clients=%s): %s",
+                        idx + 1,
+                        len(attempts),
+                        url,
+                        attempt_clients or "default",
+                        err_msg,
+                    )
+
+        if last_dl_error is not None:
+            raise last_dl_error
 
         if info is None:
             raise RuntimeError("Could not extract media information from URL.")
@@ -474,13 +570,14 @@ def process_download(
                 "សូមជ្រើសរើសកម្រិតគុណភាពទាបជាងនេះ (ឧទាហរណ៍ <b>360p</b> ឬ <b>720p</b>) "
                 "ឬ <b>🎵 សំឡេង (MP3)</b>។",
             )
-        elif "not a bot" in err_msg.lower() or "confirm you" in err_msg.lower():
+        elif _is_bot_check_error(err_msg):
             safe_edit_message(
                 chat_id,
                 status_message_id,
                 "⚠️ <b>YouTube Blocked Server IP (Bot Check)</b>\n\n"
-                "YouTube is requiring cookies on this cloud server.\n"
-                "Please add/update <code>cookies.txt</code> in Render <b>Environment → Secret Files</b>.",
+                "YouTube is requiring fresh cookies or a proxy on this cloud server.\n"
+                "Please update <code>cookies.txt</code> in Render <b>Environment → Secret Files</b> "
+                "(or set <code>YOUTUBE_COOKIES</code> / <code>YTDLP_PROXY</code>).",
             )
         else:
             safe_edit_message(
