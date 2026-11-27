@@ -9,7 +9,7 @@ __pycache__/
 *.py[cod]
 *$py.class
 
-# Temporary media files
+# Temporary media & generated files
 *.mp4
 *.mp3
 *.webm
@@ -17,3 +17,7 @@ __pycache__/
 *.m4a
 *.part
 *.ytdl
+*.pdf
+*.jpg
+*.jpeg
+*.png

@@ -1,3 +1,4 @@
+import asyncio
 import glob
 import logging
 import os
@@ -7,10 +8,16 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
+import edge_tts
+import qrcode
+import requests
 import telebot
-from flask import Flask
-from telebot import types
 import yt_dlp
+from flask import Flask
+from google import genai
+from google.genai import types as genai_types
+from PIL import Image
+from telebot import types
 
 # ---------------------------------------------------------------------------
 # Configuration & Logging
@@ -47,8 +54,12 @@ if not BOT_TOKEN:
         "Set BOT_TOKEN before starting the bot."
     )
 
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = "gemini-2.5-flash"
+
 PORT = int(os.environ.get("PORT", 8080))
 MAX_FILE_SIZE = 50 * 1024 * 1024  # 50 MB Telegram Bot API limit
+TELEGRAM_MAX_TEXT = 4000
 
 COOKIE_PATHS = (
     "/etc/secrets/cookies.txt",  # Render Secret Files
@@ -57,12 +68,45 @@ COOKIE_PATHS = (
 
 URL_REGEX = re.compile(r"https?://[^\s]+", re.IGNORECASE)
 
-# Thread pool for concurrent downloads without blocking Telegram polling
-download_executor = ThreadPoolExecutor(max_workers=4)
+# Menu button labels (3x2 persistent Main Menu + Back button)
+BTN_DOWNLOAD = "🎬 Download Video/MP3"
+BTN_AI = "🤖 AI Chat & Translate"
+BTN_OCR = "📝 Photo to Text (OCR)"
+BTN_PDF = "📄 Image to PDF"
+BTN_TTS = "🗣️ Text to Voice (MP3)"
+BTN_QR_SHORT = "🛠️ QR & Short Link"
+BTN_BACK_MENU = "🔙 Back to Main Menu"
+BTN_HOME_MENU = "🏠 Main Menu"
 
-# Thread-safe URL store keyed by (chat_id, bot_prompt_message_id)
+MAIN_MENU_BUTTONS = {
+    BTN_DOWNLOAD,
+    BTN_AI,
+    BTN_OCR,
+    BTN_PDF,
+    BTN_TTS,
+    BTN_QR_SHORT,
+}
+
+TTS_VOICES = {
+    "km-KH-SreymomNeural": "🇰🇭 Khmer Female (Sreymom)",
+    "km-KH-PisethNeural": "🇰🇭 Khmer Male (Piseth)",
+    "en-US-JennyNeural": "🇺🇸 English Female (Jenny)",
+}
+DEFAULT_TTS_VOICE = "km-KH-SreymomNeural"
+
+# Shared thread pool (4 workers keeps memory usage well within 512MB RAM)
+task_executor = ThreadPoolExecutor(max_workers=4)
+
+# Thread-safe state stores
 url_store: dict[tuple[int, int], str] = {}
 url_store_lock = threading.Lock()
+
+user_mode: dict[int, Optional[str]] = {}
+user_tts_voice: dict[int, str] = {}
+user_state_lock = threading.Lock()
+
+_gemini_client: Optional[genai.Client] = None
+_gemini_lock = threading.Lock()
 
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 
@@ -80,43 +124,131 @@ def health_check() -> tuple[str, int]:
 
 def run_keep_alive() -> None:
     """Run Flask web server in a background daemon thread."""
-    # Disable Werkzeug's reloader and reduce noisy request logs
     logging.getLogger("werkzeug").setLevel(logging.WARNING)
     logger.info("Starting Flask keep-alive server on 0.0.0.0:%s", PORT)
     app.run(host="0.0.0.0", port=PORT, debug=False, use_reloader=False)
 
 
 # ---------------------------------------------------------------------------
-# Helper Functions
+# State & Client Helpers
 # ---------------------------------------------------------------------------
 class FileTooLargeError(Exception):
     """Raised when a downloaded or target media file exceeds Telegram's 50MB limit."""
 
 
-def get_cookie_file() -> Optional[str]:
-    """Return a usable cookies.txt path, copying read-only Render secrets to /tmp."""
-    for path in COOKIE_PATHS:
-        if os.path.isfile(path) and os.path.getsize(path) > 0:
-            if path.startswith("/etc/secrets/"):
-                tmp_cookie = "/tmp/cookies.txt"
-                try:
-                    shutil.copyfile(path, tmp_cookie)
-                    return tmp_cookie
-                except OSError as exc:
-                    logger.warning("Could not copy %s to /tmp: %s", path, exc)
-            return path
-    return None
+def get_user_mode(user_id: int) -> Optional[str]:
+    """Return the active tool mode for a user/chat."""
+    with user_state_lock:
+        return user_mode.get(user_id)
+
+
+def set_user_mode(user_id: int, mode: Optional[str]) -> None:
+    """Set or clear the active tool mode for a user/chat."""
+    with user_state_lock:
+        if mode is None:
+            user_mode.pop(user_id, None)
+        else:
+            user_mode[user_id] = mode
+
+
+def get_user_voice(user_id: int) -> str:
+    """Return the selected edge-tts voice for a user/chat."""
+    with user_state_lock:
+        return user_tts_voice.get(user_id, DEFAULT_TTS_VOICE)
+
+
+def set_user_voice(user_id: int, voice: str) -> None:
+    """Store the selected edge-tts voice for a user/chat."""
+    with user_state_lock:
+        user_tts_voice[user_id] = voice
+
+
+def get_gemini_client() -> Optional[genai.Client]:
+    """Return a lazily initialized Gemini client, or None if GEMINI_API_KEY is unset."""
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip() or GEMINI_API_KEY
+    if not api_key:
+        return None
+    with _gemini_lock:
+        global _gemini_client
+        if _gemini_client is None:
+            _gemini_client = genai.Client(api_key=api_key)
+        return _gemini_client
+
+
+def remove_file_safely(file_path: Optional[str]) -> None:
+    """Delete a single temporary file if it exists."""
+    if not file_path:
+        return
+    try:
+        if os.path.isfile(file_path):
+            os.remove(file_path)
+            logger.info("Deleted temporary file: %s", file_path)
+    except OSError as exc:
+        logger.warning("Failed to delete %s: %s", file_path, exc)
 
 
 def cleanup_files(prefix: str) -> None:
     """Remove all temporary files matching the request's unique prefix."""
     for file_path in glob.glob(f"{prefix}*"):
-        try:
-            if os.path.isfile(file_path):
-                os.remove(file_path)
-                logger.info("Deleted temporary file: %s", file_path)
-        except OSError as exc:
-            logger.warning("Failed to delete %s: %s", file_path, exc)
+        remove_file_safely(file_path)
+
+
+def send_long_message(
+    chat_id: int,
+    text: str,
+    reply_to_message_id: Optional[int] = None,
+    parse_mode: Optional[str] = "HTML",
+) -> None:
+    """Send text safely within Telegram's 4096-character limit."""
+    chunks = [
+        text[i : i + TELEGRAM_MAX_TEXT]
+        for i in range(0, len(text), TELEGRAM_MAX_TEXT)
+    ] or [""]
+    for idx, chunk in enumerate(chunks):
+        bot.send_message(
+            chat_id=chat_id,
+            text=chunk,
+            reply_to_message_id=reply_to_message_id if idx == 0 else None,
+            parse_mode=parse_mode,
+        )
+
+
+def safe_edit_message(
+    chat_id: int,
+    message_id: int,
+    text: str,
+    reply_markup: Optional[types.InlineKeyboardMarkup] = None,
+) -> None:
+    """Edit a Telegram message while ignoring harmless 'not modified' errors."""
+    try:
+        bot.edit_message_text(
+            text=text,
+            chat_id=chat_id,
+            message_id=message_id,
+            reply_markup=reply_markup,
+        )
+    except telebot.apihelper.ApiTelegramException as exc:
+        if "message is not modified" not in str(exc).lower():
+            logger.warning("Could not edit status message: %s", exc)
+
+
+# ---------------------------------------------------------------------------
+# Keyboard Builders
+# ---------------------------------------------------------------------------
+def build_main_menu_keyboard() -> types.ReplyKeyboardMarkup:
+    """Build the persistent 3x2 Main Menu ReplyKeyboardMarkup."""
+    markup = types.ReplyKeyboardMarkup(resize_keyboard=True, is_persistent=True)
+    markup.row(types.KeyboardButton(BTN_DOWNLOAD), types.KeyboardButton(BTN_AI))
+    markup.row(types.KeyboardButton(BTN_OCR), types.KeyboardButton(BTN_PDF))
+    markup.row(types.KeyboardButton(BTN_TTS), types.KeyboardButton(BTN_QR_SHORT))
+    return markup
+
+
+def build_back_keyboard() -> types.ReplyKeyboardMarkup:
+    """Build a single-button persistent keyboard to return to Main Menu."""
+    markup = types.ReplyKeyboardMarkup(resize_keyboard=True, is_persistent=True)
+    markup.row(types.KeyboardButton(BTN_BACK_MENU))
+    return markup
 
 
 def build_quality_keyboard() -> types.InlineKeyboardMarkup:
@@ -130,6 +262,60 @@ def build_quality_keyboard() -> types.InlineKeyboardMarkup:
     markup.row(btn_360, btn_720, btn_1080)
     markup.row(btn_mp3)
     return markup
+
+
+def build_ai_submenu_keyboard() -> types.InlineKeyboardMarkup:
+    """Build inline sub-menu for AI Chat & Translate modes."""
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    markup.add(
+        types.InlineKeyboardButton(
+            "💬 AI Chat (សួរឆ្លើយ AI)", callback_data="mode:ai_chat"
+        ),
+        types.InlineKeyboardButton(
+            "🇰🇭 Translate to Khmer (បកប្រែជាខ្មែរ)", callback_data="mode:translate_km"
+        ),
+        types.InlineKeyboardButton(
+            "🇺🇸 Translate to English (បកប្រែជាអង់គ្លេស)",
+            callback_data="mode:translate_en",
+        ),
+    )
+    return markup
+
+
+def build_tts_voice_keyboard() -> types.InlineKeyboardMarkup:
+    """Build inline voice selector for Text to Voice (MP3)."""
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    for voice_id, label in TTS_VOICES.items():
+        markup.add(types.InlineKeyboardButton(label, callback_data=f"tts:{voice_id}"))
+    return markup
+
+
+def build_qr_short_submenu_keyboard() -> types.InlineKeyboardMarkup:
+    """Build inline sub-menu for QR Code & Short Link."""
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    markup.row(
+        types.InlineKeyboardButton("📱 Create QR Code", callback_data="mode:qr"),
+        types.InlineKeyboardButton("🔗 Shorten Link", callback_data="mode:shortlink"),
+    )
+    return markup
+
+
+# ---------------------------------------------------------------------------
+# Tool 1: Video / MP3 Downloader (yt-dlp + cookies.txt + 50MB limit)
+# ---------------------------------------------------------------------------
+def get_cookie_file() -> Optional[str]:
+    """Return a usable cookies.txt path, copying read-only Render secrets to /tmp."""
+    for path in COOKIE_PATHS:
+        if os.path.isfile(path) and os.path.getsize(path) > 0:
+            if path.startswith("/etc/secrets/"):
+                tmp_cookie = "/tmp/cookies.txt"
+                try:
+                    shutil.copyfile(path, tmp_cookie)
+                    return tmp_cookie
+                except OSError as exc:
+                    logger.warning("Could not copy %s to /tmp: %s", path, exc)
+            return path
+    return None
 
 
 def build_ydl_options(mode: str, output_prefix: str) -> dict:
@@ -198,15 +384,6 @@ def find_downloaded_file(output_prefix: str, expected_ext: str) -> Optional[str]
     return candidates[0] if candidates else None
 
 
-def safe_edit_message(chat_id: int, message_id: int, text: str) -> None:
-    """Edit a Telegram message while ignoring harmless 'not modified' errors."""
-    try:
-        bot.edit_message_text(text=text, chat_id=chat_id, message_id=message_id)
-    except telebot.apihelper.ApiTelegramException as exc:
-        if "message is not modified" not in str(exc).lower():
-            logger.warning("Could not edit status message: %s", exc)
-
-
 def process_download(
     chat_id: int,
     status_message_id: int,
@@ -231,7 +408,6 @@ def process_download(
         if info is None:
             raise RuntimeError("Could not extract media information from URL.")
 
-        # If yt-dlp skipped download due to max_filesize, file won't exist
         file_path = find_downloaded_file(unique_prefix, expected_ext)
         if not file_path:
             raise FileTooLargeError(
@@ -271,7 +447,6 @@ def process_download(
                     timeout=120,
                 )
 
-        # Remove the status message once the media is delivered
         try:
             bot.delete_message(chat_id, status_message_id)
         except telebot.apihelper.ApiTelegramException:
@@ -326,31 +501,15 @@ def process_download(
         cleanup_files(unique_prefix)
 
 
-# ---------------------------------------------------------------------------
-# Telegram Bot Handlers
-# ---------------------------------------------------------------------------
-@bot.message_handler(commands=["start", "help"])
-def handle_start(message: types.Message) -> None:
-    """Welcome message explaining how to use the bot."""
-    welcome_text = (
-        "👋 <b>សូមស្វាគមន៍មកកាន់ Snnheng Bot ទាញយកវីដេអូ និងសំឡេង!</b>\n\n"
-        "ខ្ញុំអាចជួយទាញយកវីដេអូ និងសំឡេងពី <b>YouTube</b>, <b>Facebook</b> និង <b>TikTok</b>។\n\n"
-        "<b>របៀបប្រើប្រាស់៖</b>\n"
-        "1️⃣ ផ្ញើតំណភ្ជាប់ (Link) ដែលត្រឹមត្រូវ ដែលចាប់ផ្តើមដោយ <code>http://</code> ឬ <code>https://</code> មកកាន់ខ្ញុំ។\n"
-        "2️⃣ ជ្រើសរើសកម្រិតគុណភាពវីដេអូដែលអ្នកចង់បាន (<b>360p</b>, <b>720p</b>, <b>1080p</b>) "
-        "ឬ <b>សំឡេង (MP3)</b>។\n"
-        "3️⃣ រង់ចាំមួយភ្លែត ខណៈពេលដែលខ្ញុំដំណើរការ និងផ្ញើឯកសារជូនអ្នក!\n\n"
-        "<i>ចំណាំ៖ Telegram កំណត់ទំហំឯកសារដែល Bot អាចផ្ញើបានត្រឹម 50 MB ប៉ុណ្ណោះ។ "
-        "សម្រាប់វីដេអូដែលមានរយៈពេលវែង សូមជ្រើសរើស 360p, 720p ឬ MP3។</i>"
-    )
-    bot.reply_to(message, welcome_text)
-
-
-@bot.message_handler(func=lambda msg: bool(msg.text and URL_REGEX.search(msg.text)))
-def handle_url(message: types.Message) -> None:
+def prompt_video_download(message: types.Message) -> None:
     """Detect URLs and present inline format/quality selection buttons."""
     match = URL_REGEX.search(message.text or "")
     if not match:
+        bot.reply_to(
+            message,
+            "⚠️ សូមផ្ញើតំណភ្ជាប់វីដេអូដែលត្រឹមត្រូវ (<code>http://</code> ឬ <code>https://</code>)\n"
+            "Please send a valid video URL starting with <code>http://</code> or <code>https://</code>.",
+        )
         return
 
     url = match.group(0).strip()
@@ -364,16 +523,458 @@ def handle_url(message: types.Message) -> None:
         url_store[(sent.chat.id, sent.message_id)] = url
 
 
-@bot.message_handler(func=lambda msg: True)
-def handle_fallback(message: types.Message) -> None:
-    """Prompt users who send non-URL text."""
-    bot.reply_to(
-        message,
-        "សូមផ្ញើតំណភ្ជាប់វីដេអូដែលត្រឹមត្រូវ ដែលចាប់ផ្តើមដោយ <code>http://</code> ឬ <code>https://</code> "
-        "(YouTube, Facebook ឬ TikTok)។",
+# ---------------------------------------------------------------------------
+# Tool 2: AI Chat & Translate (Google Gemini 2.5 Flash)
+# ---------------------------------------------------------------------------
+def process_ai_text(
+    chat_id: int, reply_to_id: int, text: str, mode: str
+) -> None:
+    """Process AI Chat or Translation using google-genai."""
+    client = get_gemini_client()
+    if client is None:
+        bot.send_message(
+            chat_id,
+            "⚠️ <b>មុខងារ AI មិនទាន់បានកំណត់ GEMINI_API_KEY ទេ។</b>\n"
+            "AI feature is unavailable because <code>GEMINI_API_KEY</code> is not configured.",
+            reply_to_message_id=reply_to_id,
+        )
+        return
+
+    if mode == "translate_km":
+        prompt = (
+            "Translate the following text accurately and naturally into Khmer (ភាសាខ្មែរ). "
+            "Return only the translated text:\n\n"
+            f"{text}"
+        )
+    elif mode == "translate_en":
+        prompt = (
+            "Translate the following text accurately and naturally into English. "
+            "Return only the translated text:\n\n"
+            f"{text}"
+        )
+    else:
+        prompt = (
+            "You are a helpful, concise bilingual assistant (Khmer and English). "
+            "Reply in the same language the user used unless they ask otherwise.\n\n"
+            f"User: {text}"
+        )
+
+    try:
+        bot.send_chat_action(chat_id, "typing")
+        response = client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=prompt,
+        )
+        result_text = (response.text or "").strip()
+        if not result_text:
+            result_text = "⚠️ មិនមានចម្លើយពី AI ទេ។ / No response generated."
+        send_long_message(
+            chat_id,
+            telebot.util.escape(result_text),
+            reply_to_message_id=reply_to_id,
+        )
+    except Exception as exc:
+        logger.exception("Gemini AI error for chat_id=%s: %s", chat_id, exc)
+        bot.send_message(
+            chat_id,
+            "❌ <b>មានបញ្ហាក្នុងការទាក់ទង AI។</b> សូមព្យាយាមម្តងទៀត។\n"
+            "Could not get an AI response. Please try again later.",
+            reply_to_message_id=reply_to_id,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Tool 3: Photo to Text (OCR — Khmer & English via Gemini 2.5 Flash)
+# ---------------------------------------------------------------------------
+def process_ocr_image(
+    chat_id: int, reply_to_id: int, file_id: str, mime_type: str = "image/jpeg"
+) -> None:
+    """Download image temporarily, extract Khmer & English text with Gemini, and clean up."""
+    tmp_path = f"ocr_{chat_id}_{reply_to_id}.jpg"
+    status_msg = bot.send_message(
+        chat_id,
+        "📝 <b>កំពុងស្កេនអក្សរពីរូបភាព...</b>\nExtracting text from image...",
+        reply_to_message_id=reply_to_id,
+    )
+
+    try:
+        client = get_gemini_client()
+        if client is None:
+            safe_edit_message(
+                chat_id,
+                status_msg.message_id,
+                "⚠️ <b>មុខងារ OCR មិនទាន់បានកំណត់ GEMINI_API_KEY ទេ។</b>\n"
+                "OCR is unavailable because <code>GEMINI_API_KEY</code> is not set on the server.",
+            )
+            return
+
+        file_info = bot.get_file(file_id)
+        downloaded_bytes = bot.download_file(file_info.file_path)
+        with open(tmp_path, "wb") as f:
+            f.write(downloaded_bytes)
+
+        with open(tmp_path, "rb") as f:
+            image_bytes = f.read()
+
+        ocr_prompt = (
+            "Extract all visible Khmer and English text from this image accurately, "
+            "preserving line breaks and reading order. Do not add commentary or explanations. "
+            "If no readable text is found, reply with: NO_TEXT_FOUND"
+        )
+        image_part = genai_types.Part.from_bytes(
+            data=image_bytes, mime_type=mime_type
+        )
+        response = client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=[ocr_prompt, image_part],
+        )
+        extracted = (response.text or "").strip()
+
+        if not extracted or extracted == "NO_TEXT_FOUND":
+            safe_edit_message(
+                chat_id,
+                status_msg.message_id,
+                "⚠️ <b>រកមិនឃើញអក្សរនៅក្នុងរូបភាពនេះទេ។</b>\nNo readable text found in this image.",
+            )
+            return
+
+        try:
+            bot.delete_message(chat_id, status_msg.message_id)
+        except telebot.apihelper.ApiTelegramException:
+            pass
+
+        formatted = (
+            "📝 <b>អក្សរដែលបានដកស្រង់ (Extracted Text):</b>\n\n"
+            f"<code>{telebot.util.escape(extracted)}</code>"
+        )
+        if len(formatted) <= TELEGRAM_MAX_TEXT:
+            bot.send_message(
+                chat_id, formatted, reply_to_message_id=reply_to_id
+            )
+        else:
+            send_long_message(
+                chat_id,
+                telebot.util.escape(extracted),
+                reply_to_message_id=reply_to_id,
+            )
+    except Exception as exc:
+        logger.exception("OCR failed for chat_id=%s: %s", chat_id, exc)
+        safe_edit_message(
+            chat_id,
+            status_msg.message_id,
+            "❌ <b>បរាជ័យក្នុងការដកស្រង់អក្សរ។</b> សូមព្យាយាមម្តងទៀត។\n"
+            "Failed to extract text from image. Please try again.",
+        )
+    finally:
+        remove_file_safely(tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# Tool 4: Image to PDF Converter (Pillow)
+# ---------------------------------------------------------------------------
+def process_image_to_pdf(
+    chat_id: int, reply_to_id: int, file_id: str
+) -> None:
+    """Download photo, convert to RGB PDF via Pillow, send document, and clean up."""
+    tmp_img_path = f"pdf_src_{chat_id}_{reply_to_id}.jpg"
+    tmp_pdf_path = f"image_{chat_id}_{reply_to_id}.pdf"
+    status_msg = bot.send_message(
+        chat_id,
+        "📄 <b>កំពុងបំប្លែងរូបភាពទៅជា PDF...</b>\nConverting image to PDF...",
+        reply_to_message_id=reply_to_id,
+    )
+
+    try:
+        file_info = bot.get_file(file_id)
+        downloaded_bytes = bot.download_file(file_info.file_path)
+        with open(tmp_img_path, "wb") as f:
+            f.write(downloaded_bytes)
+
+        with Image.open(tmp_img_path) as img:
+            rgb_img = img.convert("RGB")
+            rgb_img.save(tmp_pdf_path, "PDF", resolution=100.0)
+
+        bot.send_chat_action(chat_id, "upload_document")
+        with open(tmp_pdf_path, "rb") as pdf_file:
+            bot.send_document(
+                chat_id=chat_id,
+                document=pdf_file,
+                caption="📄 <b>រូបភាពរបស់អ្នកត្រូវបានបំប្លែងជា PDF រួចរាល់!</b>\nConverted to PDF.",
+                reply_to_message_id=reply_to_id,
+                timeout=120,
+            )
+
+        try:
+            bot.delete_message(chat_id, status_msg.message_id)
+        except telebot.apihelper.ApiTelegramException:
+            pass
+    except Exception as exc:
+        logger.exception("Image to PDF failed for chat_id=%s: %s", chat_id, exc)
+        safe_edit_message(
+            chat_id,
+            status_msg.message_id,
+            "❌ <b>បរាជ័យក្នុងការបំប្លែងទៅជា PDF។</b> សូមព្យាយាមម្តងទៀត។\n"
+            "Failed to convert image to PDF.",
+        )
+    finally:
+        remove_file_safely(tmp_img_path)
+        remove_file_safely(tmp_pdf_path)
+
+
+# ---------------------------------------------------------------------------
+# Tool 5: Text to Voice (MP3 via edge-tts)
+# ---------------------------------------------------------------------------
+async def _synthesize_edge_tts(text: str, voice: str, output_path: str) -> None:
+    """Async helper to synthesize speech to an MP3 file using edge-tts."""
+    communicate = edge_tts.Communicate(text, voice)
+    await communicate.save(output_path)
+
+
+def process_text_to_voice(
+    chat_id: int, reply_to_id: int, text: str, voice: str
+) -> None:
+    """Convert text to MP3 using edge-tts, send audio, and delete temp file."""
+    tmp_mp3_path = f"tts_{chat_id}_{reply_to_id}.mp3"
+    status_msg = bot.send_message(
+        chat_id,
+        "🗣️ <b>កំពុងបង្កើតសំឡេង MP3...</b>\nGenerating voice audio...",
+        reply_to_message_id=reply_to_id,
+    )
+
+    try:
+        asyncio.run(_synthesize_edge_tts(text, voice, tmp_mp3_path))
+
+        if not os.path.isfile(tmp_mp3_path) or os.path.getsize(tmp_mp3_path) == 0:
+            raise RuntimeError("edge-tts produced an empty audio file.")
+
+        voice_label = TTS_VOICES.get(voice, voice)
+        bot.send_chat_action(chat_id, "upload_audio")
+        with open(tmp_mp3_path, "rb") as audio_file:
+            bot.send_audio(
+                chat_id=chat_id,
+                audio=audio_file,
+                title="Text to Voice",
+                performer=voice_label,
+                caption=f"🗣️ <b>{telebot.util.escape(voice_label)}</b>",
+                reply_to_message_id=reply_to_id,
+                timeout=120,
+            )
+
+        try:
+            bot.delete_message(chat_id, status_msg.message_id)
+        except telebot.apihelper.ApiTelegramException:
+            pass
+    except Exception as exc:
+        logger.exception("TTS failed for chat_id=%s: %s", chat_id, exc)
+        safe_edit_message(
+            chat_id,
+            status_msg.message_id,
+            "❌ <b>បរាជ័យក្នុងការបង្កើតសំឡេង។</b> សូមពិនិត្យអត្ថបទ ហើយព្យាយាមម្តងទៀត។\n"
+            "Failed to generate speech audio. Please try again.",
+        )
+    finally:
+        remove_file_safely(tmp_mp3_path)
+
+
+# ---------------------------------------------------------------------------
+# Tool 6: QR Code Generator & URL Shortener
+# ---------------------------------------------------------------------------
+def process_qr_code(chat_id: int, reply_to_id: int, text: str) -> None:
+    """Generate a QR code PNG via qrcode[pil], send it, and clean up."""
+    tmp_qr_path = f"qr_{chat_id}_{reply_to_id}.png"
+    try:
+        qr = qrcode.QRCode(
+            version=1,
+            error_correction=qrcode.constants.ERROR_CORRECT_M,
+            box_size=10,
+            border=4,
+        )
+        qr.add_data(text)
+        qr.make(fit=True)
+        img = qr.make_image(fill_color="black", back_color="white")
+        img.save(tmp_qr_path)
+
+        bot.send_chat_action(chat_id, "upload_photo")
+        with open(tmp_qr_path, "rb") as photo_file:
+            bot.send_photo(
+                chat_id=chat_id,
+                photo=photo_file,
+                caption="📱 <b>QR Code របស់អ្នករួចរាល់ហើយ!</b>\nHere is your QR Code.",
+                reply_to_message_id=reply_to_id,
+            )
+    except Exception as exc:
+        logger.exception("QR generation failed for chat_id=%s: %s", chat_id, exc)
+        bot.send_message(
+            chat_id,
+            "❌ <b>បរាជ័យក្នុងការបង្កើត QR Code។</b>\nFailed to generate QR Code.",
+            reply_to_message_id=reply_to_id,
+        )
+    finally:
+        remove_file_safely(tmp_qr_path)
+
+
+def process_shorten_link(chat_id: int, reply_to_id: int, text: str) -> None:
+    """Shorten a URL using the free TinyURL API."""
+    match = URL_REGEX.search(text)
+    if not match:
+        bot.send_message(
+            chat_id,
+            "⚠️ <b>សូមផ្ញើតំណភ្ជាប់ (URL) ដែលត្រឹមត្រូវ</b> (ចាប់ផ្តើមដោយ <code>http://</code> ឬ <code>https://</code>)។\n"
+            "Please send a valid URL starting with <code>http://</code> or <code>https://</code>.",
+            reply_to_message_id=reply_to_id,
+        )
+        return
+
+    long_url = match.group(0).strip()
+    try:
+        resp = requests.get(
+            "https://tinyurl.com/api-create.php",
+            params={"url": long_url},
+            timeout=15,
+        )
+        resp.raise_for_status()
+        short_url = resp.text.strip()
+        if not short_url.startswith("http"):
+            raise ValueError(f"Unexpected TinyURL response: {short_url}")
+
+        bot.send_message(
+            chat_id,
+            "🔗 <b>តំណភ្ជាប់ខ្លីរបស់អ្នក (Shortened Link):</b>\n"
+            f"<code>{telebot.util.escape(short_url)}</code>",
+            reply_to_message_id=reply_to_id,
+        )
+    except Exception as exc:
+        logger.exception("Shorten link failed for %s: %s", long_url, exc)
+        bot.send_message(
+            chat_id,
+            "❌ <b>មិនអាចបង្រួមតំណភ្ជាប់បានទេ។</b> សូមព្យាយាមម្តងទៀត។\n"
+            "Failed to shorten the link. Please try again.",
+            reply_to_message_id=reply_to_id,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Telegram Bot Handlers: Navigation & Main Menu
+# ---------------------------------------------------------------------------
+def send_main_menu(chat_id: int, reply_to_id: Optional[int] = None) -> None:
+    """Reset user mode and display the 3x2 persistent Main Menu."""
+    set_user_mode(chat_id, None)
+    welcome_text = (
+        "🏠 <b>ម៉ឺនុយមេ (Main Menu) — Snnheng Utility Bot</b>\n\n"
+        "សូមជ្រើសរើសឧបករណ៍ខាងក្រោម៖\n"
+        "• 🎬 <b>Download Video/MP3</b> — ទាញយកវីដេអូ/សំឡេង (YouTube, FB, TikTok)\n"
+        "• 🤖 <b>AI Chat & Translate</b> — សួរឆ្លើយ AI និងបកប្រែភាសា\n"
+        "• 📝 <b>Photo to Text (OCR)</b> — ដកស្រង់អក្សរខ្មែរ/អង់គ្លេសពីរូបភាព\n"
+        "• 📄 <b>Image to PDF</b> — បំប្លែងរូបភាពទៅជាឯកសារ PDF\n"
+        "• 🗣️ <b>Text to Voice (MP3)</b> — បំប្លែងអក្សរទៅជាសំឡេង MP3\n"
+        "• 🛠️ <b>QR & Short Link</b> — បង្កើត QR Code និងបង្រួម Link\n\n"
+        "<i>Choose a tool from the menu below (or paste a video link directly):</i>"
+    )
+    bot.send_message(
+        chat_id=chat_id,
+        text=welcome_text,
+        reply_to_message_id=reply_to_id,
+        reply_markup=build_main_menu_keyboard(),
     )
 
 
+@bot.message_handler(commands=["start", "help", "menu"])
+def handle_start(message: types.Message) -> None:
+    """Show the 3x2 persistent Main Menu on /start, /help, or /menu."""
+    send_main_menu(message.chat.id, reply_to_id=message.message_id)
+
+
+@bot.message_handler(
+    func=lambda msg: bool(msg.text and msg.text.strip() in {BTN_BACK_MENU, BTN_HOME_MENU})
+)
+def handle_back_to_menu(message: types.Message) -> None:
+    """Return user to the Main Menu and reset their active mode."""
+    send_main_menu(message.chat.id, reply_to_id=message.message_id)
+
+
+@bot.message_handler(
+    func=lambda msg: bool(msg.text and msg.text.strip() in MAIN_MENU_BUTTONS)
+)
+def handle_main_menu_selection(message: types.Message) -> None:
+    """Handle taps on any of the 6 Main Menu buttons and switch mode immediately."""
+    choice = (message.text or "").strip()
+    chat_id = message.chat.id
+
+    if choice == BTN_DOWNLOAD:
+        set_user_mode(chat_id, "download")
+        bot.send_message(
+            chat_id,
+            "🎬 <b>ទាញយកវីដេអូ និងសំឡេង (Download Video/MP3)</b>\n\n"
+            "សូមផ្ញើតំណភ្ជាប់ (Link) ពី YouTube, Facebook ឬ TikTok មកកាន់ខ្ញុំ។\n"
+            "Please send a video link (<code>http://</code> or <code>https://</code>).\n\n"
+            "<i>ចំណាំ៖ ទំហំឯកសារអតិបរមា 50MB។</i>",
+            reply_markup=build_back_keyboard(),
+        )
+    elif choice == BTN_AI:
+        set_user_mode(chat_id, "ai_chat")
+        bot.send_message(
+            chat_id,
+            "🤖 <b>AI Chat & Translate</b>\n"
+            "បានប្តូរទៅមុខងារ AI។ ចុច 🔙 Back to Main Menu ដើម្បីត្រឡប់ក្រោយ។",
+            reply_markup=build_back_keyboard(),
+        )
+        bot.send_message(
+            chat_id,
+            "សូមជ្រើសរើសមុខងាររងខាងក្រោម (Select an AI mode) ឬផ្ញើសារដើម្បីជជែកជាមួយ AI៖",
+            reply_markup=build_ai_submenu_keyboard(),
+        )
+    elif choice == BTN_OCR:
+        set_user_mode(chat_id, "ocr")
+        bot.send_message(
+            chat_id,
+            "📝 <b>ដកស្រង់អក្សរពីរូបភាព (Photo to Text - OCR)</b>\n\n"
+            "សូមផ្ញើរូបភាពដែលមានអក្សរខ្មែរ ឬអង់គ្លេស មកកាន់ខ្ញុំ។\n"
+            "Please send a photo containing Khmer or English text to extract.",
+            reply_markup=build_back_keyboard(),
+        )
+    elif choice == BTN_PDF:
+        set_user_mode(chat_id, "pdf")
+        bot.send_message(
+            chat_id,
+            "📄 <b>បំប្លែងរូបភាពជា PDF (Image to PDF)</b>\n\n"
+            "សូមផ្ញើរូបភាពមកកាន់ខ្ញុំ ដើម្បីបំប្លែងទៅជាឯកសារ PDF។\n"
+            "Please send a photo to convert it into a PDF document.",
+            reply_markup=build_back_keyboard(),
+        )
+    elif choice == BTN_TTS:
+        set_user_mode(chat_id, "tts")
+        current_voice = TTS_VOICES.get(get_user_voice(chat_id), DEFAULT_TTS_VOICE)
+        bot.send_message(
+            chat_id,
+            f"🗣️ <b>បំប្លែងអក្សរជាសំឡេង (Text to Voice - MP3)</b>\n"
+            f"សំឡេងបច្ចុប្បន្ន: <b>{current_voice}</b>",
+            reply_markup=build_back_keyboard(),
+        )
+        bot.send_message(
+            chat_id,
+            "សូមជ្រើសរើសសំឡេងខាងក្រោម រួចផ្ញើអត្ថបទរបស់អ្នក៖\n"
+            "Please select a voice below, then send your text:",
+            reply_markup=build_tts_voice_keyboard(),
+        )
+    elif choice == BTN_QR_SHORT:
+        set_user_mode(chat_id, "qr")
+        bot.send_message(
+            chat_id,
+            "🛠️ <b>QR Code & Short Link</b>\n"
+            "សូមជ្រើសរើសមុខងារខាងក្រោម៖",
+            reply_markup=build_back_keyboard(),
+        )
+        bot.send_message(
+            chat_id,
+            "ជ្រើសរើស <b>Create QR Code</b> ឬ <b>Shorten Link</b>៖\n"
+            "Choose an option below:",
+            reply_markup=build_qr_short_submenu_keyboard(),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Telegram Bot Handlers: Inline Callbacks
+# ---------------------------------------------------------------------------
 @bot.callback_query_handler(func=lambda call: call.data and call.data.startswith("dl:"))
 def handle_download_callback(call: types.CallbackQuery) -> None:
     """Handle inline button clicks for video quality or MP3 audio."""
@@ -384,7 +985,6 @@ def handle_download_callback(call: types.CallbackQuery) -> None:
     with url_store_lock:
         url = url_store.pop((chat_id, message_id), None)
 
-    # Fallback: extract URL from the original user message if bot restarted
     if not url and call.message.reply_to_message and call.message.reply_to_message.text:
         match = URL_REGEX.search(call.message.reply_to_message.text)
         if match:
@@ -399,7 +999,179 @@ def handle_download_callback(call: types.CallbackQuery) -> None:
         return
 
     bot.answer_callback_query(call.id, "កំពុងចាប់ផ្តើមទាញយក...")
-    download_executor.submit(process_download, chat_id, message_id, url, mode)
+    task_executor.submit(process_download, chat_id, message_id, url, mode)
+
+
+@bot.callback_query_handler(
+    func=lambda call: call.data and call.data.startswith("mode:")
+)
+def handle_submode_callback(call: types.CallbackQuery) -> None:
+    """Handle inline sub-menu selection for AI Chat/Translate and QR/Short Link."""
+    submode = call.data.split(":", 1)[1]
+    chat_id = call.message.chat.id
+    message_id = call.message.message_id
+
+    mode_instructions = {
+        "ai_chat": (
+            "💬 <b>AI Chat Mode</b>\n"
+            "សូមសរសេរសំណួរ ឬសាររបស់អ្នកមកកាន់ខ្ញុំ!\n"
+            "Send any question or message to chat with AI."
+        ),
+        "translate_km": (
+            "🇰🇭 <b>Translate to Khmer Mode</b>\n"
+            "សូមផ្ញើអត្ថបទដែលអ្នកចង់បកប្រែជាភាសាខ្មែរ។\n"
+            "Send any text to translate it into Khmer."
+        ),
+        "translate_en": (
+            "🇺🇸 <b>Translate to English Mode</b>\n"
+            "សូមផ្ញើអត្ថបទដែលអ្នកចង់បកប្រែជាភាសាអង់គ្លេស។\n"
+            "Send any text to translate it into English."
+        ),
+        "qr": (
+            "📱 <b>Create QR Code Mode</b>\n"
+            "សូមផ្ញើអត្ថបទ ឬតំណភ្ជាប់ (URL) ដើម្បីបង្កើតជា QR Code។\n"
+            "Send any text or URL to generate a QR Code."
+        ),
+        "shortlink": (
+            "🔗 <b>Shorten Link Mode</b>\n"
+            "សូមផ្ញើតំណភ្ជាប់វែង (<code>http://</code> ឬ <code>https://</code>) ដើម្បីបង្រួមឲ្យខ្លី។\n"
+            "Send a long URL to shorten it via TinyURL."
+        ),
+    }
+
+    if submode not in mode_instructions:
+        bot.answer_callback_query(call.id, "Unknown option.")
+        return
+
+    set_user_mode(chat_id, submode)
+    bot.answer_callback_query(call.id, "បានជ្រើសរើសមុខងារ!")
+    safe_edit_message(chat_id, message_id, mode_instructions[submode])
+
+
+@bot.callback_query_handler(
+    func=lambda call: call.data and call.data.startswith("tts:")
+)
+def handle_tts_voice_callback(call: types.CallbackQuery) -> None:
+    """Handle inline voice selection for Text to Voice (MP3)."""
+    voice_id = call.data.split(":", 1)[1]
+    if voice_id not in TTS_VOICES:
+        bot.answer_callback_query(call.id, "Unsupported voice.")
+        return
+
+    chat_id = call.message.chat.id
+    set_user_voice(chat_id, voice_id)
+    set_user_mode(chat_id, "tts")
+    voice_label = TTS_VOICES[voice_id]
+
+    bot.answer_callback_query(call.id, f"Selected {voice_label}")
+    safe_edit_message(
+        chat_id,
+        call.message.message_id,
+        f"✅ <b>បានជ្រើសរើសសំឡេង៖</b> {voice_label}\n\n"
+        "ឥឡូវនេះ សូមផ្ញើអត្ថបទមកកាន់ខ្ញុំ ដើម្បីបំប្លែងទៅជាសំឡេង MP3!\n"
+        "Now send any text to convert it into an MP3 audio file.",
+        reply_markup=build_tts_voice_keyboard(),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Telegram Bot Handlers: Media & Text Routing
+# ---------------------------------------------------------------------------
+@bot.message_handler(content_types=["photo"])
+def handle_photo(message: types.Message) -> None:
+    """Route incoming photos to OCR or Image-to-PDF based on user_mode."""
+    chat_id = message.chat.id
+    mode = get_user_mode(chat_id)
+    file_id = message.photo[-1].file_id
+
+    if mode == "ocr":
+        task_executor.submit(
+            process_ocr_image, chat_id, message.message_id, file_id, "image/jpeg"
+        )
+    elif mode == "pdf":
+        task_executor.submit(
+            process_image_to_pdf, chat_id, message.message_id, file_id
+        )
+    else:
+        bot.reply_to(
+            message,
+            "📷 សូមជ្រើសរើសមុខងារ <b>📝 Photo to Text (OCR)</b> ឬ <b>📄 Image to PDF</b> ពីម៉ឺនុយជាមុនសិន!\n"
+            "Please select <b>📝 Photo to Text (OCR)</b> or <b>📄 Image to PDF</b> from the Main Menu first.",
+            reply_markup=build_main_menu_keyboard(),
+        )
+
+
+@bot.message_handler(
+    content_types=["document"],
+    func=lambda msg: bool(
+        msg.document
+        and msg.document.mime_type
+        and msg.document.mime_type.startswith("image/")
+    ),
+)
+def handle_image_document(message: types.Message) -> None:
+    """Also support uncompressed image files sent as documents for OCR/PDF."""
+    chat_id = message.chat.id
+    mode = get_user_mode(chat_id)
+    file_id = message.document.file_id
+    mime_type = message.document.mime_type or "image/jpeg"
+
+    if mode == "ocr":
+        task_executor.submit(
+            process_ocr_image, chat_id, message.message_id, file_id, mime_type
+        )
+    elif mode == "pdf":
+        task_executor.submit(
+            process_image_to_pdf, chat_id, message.message_id, file_id
+        )
+    else:
+        bot.reply_to(
+            message,
+            "📷 សូមជ្រើសរើសមុខងារ <b>📝 Photo to Text (OCR)</b> ឬ <b>📄 Image to PDF</b> ពីម៉ឺនុយជាមុនសិន!\n"
+            "Please select <b>📝 Photo to Text (OCR)</b> or <b>📄 Image to PDF</b> from the Main Menu first.",
+            reply_markup=build_main_menu_keyboard(),
+        )
+
+
+@bot.message_handler(func=lambda msg: True)
+def handle_text_message(message: types.Message) -> None:
+    """Route text messages according to the user's active tool mode."""
+    chat_id = message.chat.id
+    text = (message.text or "").strip()
+    mode = get_user_mode(chat_id)
+
+    if not text:
+        return
+
+    if mode == "download":
+        prompt_video_download(message)
+    elif mode in {"ai_chat", "translate_km", "translate_en"}:
+        task_executor.submit(process_ai_text, chat_id, message.message_id, text, mode)
+    elif mode == "tts":
+        voice = get_user_voice(chat_id)
+        task_executor.submit(
+            process_text_to_voice, chat_id, message.message_id, text, voice
+        )
+    elif mode == "qr":
+        task_executor.submit(process_qr_code, chat_id, message.message_id, text)
+    elif mode == "shortlink":
+        task_executor.submit(process_shorten_link, chat_id, message.message_id, text)
+    elif mode in {"ocr", "pdf"}:
+        bot.reply_to(
+            message,
+            "📷 មុខងារនេះត្រូវការ <b>រូបភាព</b>។ សូមផ្ញើរូបភាពមកកាន់ខ្ញុំ ឬចុច <b>🔙 Back to Main Menu</b>។\n"
+            "This mode requires a <b>photo</b>. Please send an image or tap <b>🔙 Back to Main Menu</b>.",
+        )
+    elif URL_REGEX.search(text):
+        # Preserve seamless URL download even from the Main Menu
+        prompt_video_download(message)
+    else:
+        bot.reply_to(
+            message,
+            "សូមជ្រើសរើសមុខងារពីម៉ឺនុយខាងក្រោម ឬផ្ញើតំណភ្ជាប់វីដេអូ (<code>http://</code> ឬ <code>https://</code>)។\n"
+            "Please select a tool from the menu below or send a video link.",
+            reply_markup=build_main_menu_keyboard(),
+        )
 
 
 # ---------------------------------------------------------------------------
