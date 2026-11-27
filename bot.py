@@ -138,13 +138,15 @@ def build_ydl_options(mode: str, output_prefix: str) -> dict:
         "outtmpl": f"{output_prefix}.%(ext)s",
         "noplaylist": True,
         "quiet": True,
-        "no_warnings": True,
+        "no_warnings": False,
         "max_filesize": MAX_FILE_SIZE,
         "retries": 3,
         "fragment_retries": 3,
     }
 
-    if shutil.which("node"):
+    if shutil.which("deno"):
+        common_opts["js_runtimes"] = {"deno": {}}
+    elif shutil.which("node"):
         common_opts["js_runtimes"] = {"node": {}}
     common_opts["remote_components"] = ["ejs:github"]
 
