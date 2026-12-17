@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import shutil
+import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
@@ -644,8 +645,10 @@ def process_download(
     attempts: list[tuple[Optional[str], Optional[list[str]]]] = [(cookie_file, None)]
     if cookie_file:
         attempts.append((cookie_file, ["web", "mweb"]))
+        attempts.append((None, ["web", "mweb"]))
         attempts.append((None, ["tv_downgraded", "android_vr"]))
     else:
+        attempts.append((None, ["web", "mweb"]))
         attempts.append((None, ["android_vr", "tv_downgraded"]))
         attempts.append((None, ["mweb"]))
 
@@ -1476,10 +1479,42 @@ def handle_text_message(message: types.Message) -> None:
         )
 
 
+def start_bgutil_pot_server() -> None:
+    """Start the local bgutil-ytdlp-pot-provider Deno HTTP server if installed."""
+    main_ts = "/opt/bgutil/src/main.ts"
+    deno_bin = shutil.which("deno")
+    if not (deno_bin and os.path.isfile(main_ts)):
+        return
+    try:
+        subprocess.Popen(
+            [
+                deno_bin,
+                "run",
+                "--allow-env",
+                "--allow-net",
+                "--allow-ffi=/opt/bgutil/node_modules",
+                "--allow-read=/opt/bgutil/node_modules",
+                main_ts,
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "4416",
+            ],
+            cwd="/opt/bgutil",
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        logger.info("Started bgutil PO Token server on 127.0.0.1:4416")
+    except Exception as exc:
+        logger.warning("Could not start bgutil PO Token server: %s", exc)
+
+
 # ---------------------------------------------------------------------------
 # Entrypoint
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
+    start_bgutil_pot_server()
+
     cookie_path = get_cookie_file()
     if cookie_path:
         logger.info("Loaded YouTube cookies from %s", cookie_path)
