@@ -81,8 +81,19 @@ PROXY_URL = (
     os.environ.get("YTDLP_PROXY", "").strip()
     or os.environ.get("PROXY_URL", "").strip()
 )
+RAPIDAPI_KEY = os.environ.get("RAPIDAPI_KEY", "").strip()
+RAPIDAPI_HOST = (
+    os.environ.get("RAPIDAPI_HOST", "").strip()
+    or "ytstream-download-youtube-videos.p.rapidapi.com"
+)
 
 URL_REGEX = re.compile(r"https?://[^\s]+", re.IGNORECASE)
+YOUTUBE_ID_REGEX = re.compile(
+    r"(?:https?://)?(?:www\.|m\.|music\.)?"
+    r"(?:youtube\.com/(?:watch\?(?:[^#\s]*&)?v=|shorts/|embed/|live/)|youtu\.be/)"
+    r"([A-Za-z0-9_-]{11})",
+    re.IGNORECASE,
+)
 
 # Menu button labels (3x2 persistent Main Menu + Back button)
 BTN_DOWNLOAD = "🎬 Download Video/MP3"
@@ -617,6 +628,213 @@ def build_ydl_options(
     return common_opts
 
 
+def extract_youtube_id(url: str) -> Optional[str]:
+    """Extract the 11-character YouTube video ID from a URL, or return None."""
+    match = YOUTUBE_ID_REGEX.search(url or "")
+    return match.group(1) if match else None
+
+
+def _stream_download_url(stream_url: str, dest_path: str, max_bytes: int) -> int:
+    """Stream a remote media URL to disk while enforcing a maximum byte limit."""
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        )
+    }
+    total = 0
+    with requests.get(stream_url, headers=headers, stream=True, timeout=(15, 90)) as resp:
+        resp.raise_for_status()
+        cl = resp.headers.get("Content-Length")
+        if cl and cl.isdigit() and int(cl) > max_bytes:
+            raise FileTooLargeError(
+                f"Remote stream size ({int(cl) / (1024 * 1024):.1f} MB) exceeds limit."
+            )
+        with open(dest_path, "wb") as out_file:
+            for chunk in resp.iter_content(chunk_size=128 * 1024):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > max_bytes:
+                    raise FileTooLargeError("Stream exceeded maximum allowed size.")
+                out_file.write(chunk)
+    return total
+
+
+def _content_len(fmt: dict) -> int:
+    """Parse optional contentLength field from a RapidAPI format entry."""
+    raw = fmt.get("contentLength")
+    try:
+        return int(raw) if raw is not None else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def _pick_best_audio_stream(adaptive: list[dict], muxed: list[dict]) -> Optional[dict]:
+    """Choose the best audio stream from YTStream adaptiveFormats or formats."""
+    audio_streams = [
+        f for f in adaptive if f.get("url") and "audio/" in (f.get("mimeType") or "").lower()
+    ]
+    if audio_streams:
+        audio_streams.sort(
+            key=lambda f: (
+                1 if "audio/mp4" in (f.get("mimeType") or "").lower() else 0,
+                int(f.get("bitrate") or 0),
+            ),
+            reverse=True,
+        )
+        return audio_streams[0]
+    muxed_urls = [f for f in muxed if f.get("url")]
+    return muxed_urls[0] if muxed_urls else None
+
+
+def download_youtube_via_rapidapi(
+    url: str, mode: str, output_prefix: str
+) -> tuple[str, str]:
+    """Download YouTube video/MP3 using RapidAPI (YTStream) + FFmpeg."""
+    api_key = os.environ.get("RAPIDAPI_KEY", "").strip() or RAPIDAPI_KEY
+    api_host = os.environ.get("RAPIDAPI_HOST", "").strip() or RAPIDAPI_HOST
+    if not api_key:
+        raise RuntimeError("RAPIDAPI_KEY is not configured.")
+
+    video_id = extract_youtube_id(url)
+    if not video_id:
+        raise RuntimeError("Not a YouTube URL.")
+
+    resp = requests.get(
+        f"https://{api_host}/dl",
+        headers={
+            "X-RapidAPI-Key": api_key,
+            "X-RapidAPI-Host": api_host,
+        },
+        params={"id": video_id},
+        timeout=25,
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    if data.get("status") != "OK":
+        raise RuntimeError(f"RapidAPI returned status={data.get('status')}: {data.get('msg') or data.get('error')}")
+
+    title = (data.get("title") or "YouTube Media").strip()
+    muxed = [f for f in (data.get("formats") or []) if isinstance(f, dict) and f.get("url")]
+    adaptive = [
+        f for f in (data.get("adaptiveFormats") or []) if isinstance(f, dict) and f.get("url")
+    ]
+
+    if _is_audio_mode(mode):
+        audio_fmt = _pick_best_audio_stream(adaptive, muxed)
+        if not audio_fmt:
+            raise RuntimeError("No audio stream returned by RapidAPI.")
+        raw_audio = f"{output_prefix}_raw_audio.tmp"
+        out_mp3 = f"{output_prefix}.mp3"
+        _stream_download_url(audio_fmt["url"], raw_audio, max_bytes=MAX_FILE_SIZE * 2)
+        bitrate = _mp3_bitrate(mode)
+        proc = subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-i",
+                raw_audio,
+                "-vn",
+                "-c:a",
+                "libmp3lame",
+                "-b:a",
+                f"{bitrate}k",
+                out_mp3,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        if proc.returncode != 0 or not os.path.isfile(out_mp3):
+            raise RuntimeError(f"FFmpeg MP3 conversion failed: {proc.stderr[-300:]}")
+        if os.path.getsize(out_mp3) > MAX_FILE_SIZE:
+            raise FileTooLargeError("Converted MP3 exceeds 50MB Telegram limit.")
+        return out_mp3, title
+
+    max_height = int(mode)
+    out_mp4 = f"{output_prefix}.mp4"
+
+    # Prefer muxed MP4 if it already meets the requested resolution (e.g. 360p or 720p)
+    muxed_mp4 = [
+        f
+        for f in muxed
+        if "video/mp4" in (f.get("mimeType") or "").lower()
+        and int(f.get("height") or 0) <= max_height
+    ]
+    muxed_mp4.sort(key=lambda f: (int(f.get("height") or 0), int(f.get("bitrate") or 0)), reverse=True)
+    if muxed_mp4 and int(muxed_mp4[0].get("height") or 0) >= max_height:
+        _stream_download_url(muxed_mp4[0]["url"], out_mp4, max_bytes=MAX_FILE_SIZE)
+        return out_mp4, title
+
+    # Otherwise merge best video-only + audio-only adaptive streams with FFmpeg
+    video_candidates = [
+        f
+        for f in adaptive
+        if "video/" in (f.get("mimeType") or "").lower()
+        and int(f.get("height") or 0) > 0
+        and int(f.get("height") or 0) <= max_height
+    ]
+    audio_fmt = _pick_best_audio_stream(adaptive, [])
+    if video_candidates and audio_fmt:
+        video_candidates.sort(
+            key=lambda f: (
+                int(f.get("height") or 0),
+                1 if "video/mp4" in (f.get("mimeType") or "").lower() else 0,
+                1 if "avc1" in (f.get("mimeType") or "").lower() else 0,
+                int(f.get("bitrate") or 0),
+            ),
+            reverse=True,
+        )
+        chosen_video = video_candidates[0]
+        est_size = _content_len(chosen_video) + _content_len(audio_fmt)
+        if est_size > MAX_FILE_SIZE:
+            raise FileTooLargeError(
+                f"Estimated video size ({est_size / (1024 * 1024):.1f} MB) exceeds 50MB limit."
+            )
+        raw_v = f"{output_prefix}_v.tmp"
+        raw_a = f"{output_prefix}_a.tmp"
+        _stream_download_url(chosen_video["url"], raw_v, max_bytes=MAX_FILE_SIZE)
+        _stream_download_url(audio_fmt["url"], raw_a, max_bytes=MAX_FILE_SIZE)
+        is_mp4_video = "video/mp4" in (chosen_video.get("mimeType") or "").lower()
+        v_codec = "copy" if is_mp4_video else "libx264"
+        proc = subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-i",
+                raw_v,
+                "-i",
+                raw_a,
+                "-c:v",
+                v_codec,
+                "-c:a",
+                "aac",
+                "-movflags",
+                "+faststart",
+                out_mp4,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=240,
+        )
+        if proc.returncode != 0 or not os.path.isfile(out_mp4):
+            raise RuntimeError(f"FFmpeg video merge failed: {proc.stderr[-300:]}")
+        if os.path.getsize(out_mp4) > MAX_FILE_SIZE:
+            raise FileTooLargeError("Merged MP4 exceeds 50MB Telegram limit.")
+        return out_mp4, title
+
+    # Fallback to any available muxed format
+    if muxed_mp4:
+        _stream_download_url(muxed_mp4[0]["url"], out_mp4, max_bytes=MAX_FILE_SIZE)
+        return out_mp4, title
+    if muxed:
+        _stream_download_url(muxed[0]["url"], out_mp4, max_bytes=MAX_FILE_SIZE)
+        return out_mp4, title
+
+    raise RuntimeError("No downloadable formats returned by RapidAPI.")
+
+
 def find_downloaded_file(output_prefix: str, expected_ext: str) -> Optional[str]:
     """Locate the final processed media file on disk."""
     exact_path = f"{output_prefix}.{expected_ext}"
@@ -659,46 +877,74 @@ def process_download(
             "⏳ <b>កំពុងទាញយក និងដំណើរការ...</b>",
         )
 
-        info = None
-        last_dl_error: Optional[yt_dlp.utils.DownloadError] = None
-        for idx, (attempt_cookie, attempt_clients) in enumerate(attempts):
-            ydl_opts = build_ydl_options(
-                mode,
-                unique_prefix,
-                cookie_file=attempt_cookie,
-                player_clients=attempt_clients,
-            )
+        file_path: Optional[str] = None
+        title: str = "Downloaded Media"
+
+        rapidapi_key = os.environ.get("RAPIDAPI_KEY", "").strip() or RAPIDAPI_KEY
+        if rapidapi_key and extract_youtube_id(url):
             try:
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    info = ydl.extract_info(url, download=True)
-                last_dl_error = None
-                break
-            except yt_dlp.utils.DownloadError as exc:
-                last_dl_error = exc
-                err_msg = str(exc)
-                if "File is larger than max-filesize" in err_msg:
-                    raise
-                if idx + 1 < len(attempts):
-                    logger.warning(
-                        "yt-dlp attempt %d/%d failed for %s (clients=%s): %s",
-                        idx + 1,
-                        len(attempts),
-                        url,
-                        attempt_clients or "default",
-                        err_msg,
-                    )
+                file_path, title = download_youtube_via_rapidapi(url, mode, unique_prefix)
+                logger.info("Downloaded YouTube media via RapidAPI for chat_id=%s", chat_id)
+            except FileTooLargeError:
+                raise
+            except Exception as rapid_exc:
+                logger.warning(
+                    "RapidAPI download failed for %s (%s); falling back to yt-dlp.",
+                    url,
+                    rapid_exc,
+                )
+                cleanup_files(unique_prefix)
+                cookie_file = get_cookie_file(f"{unique_prefix}_cookies.txt")
+                if cookie_file:
+                    attempts = [
+                        (cookie_file, None),
+                        (cookie_file, ["web", "mweb"]),
+                        (None, ["web", "mweb"]),
+                        (None, ["tv_downgraded", "android_vr"]),
+                    ]
 
-        if last_dl_error is not None:
-            raise last_dl_error
-
-        if info is None:
-            raise RuntimeError("Could not extract media information from URL.")
-
-        file_path = find_downloaded_file(unique_prefix, expected_ext)
         if not file_path:
-            raise FileTooLargeError(
-                "The requested file exceeds Telegram's 50MB limit or could not be saved."
-            )
+            info = None
+            last_dl_error: Optional[yt_dlp.utils.DownloadError] = None
+            for idx, (attempt_cookie, attempt_clients) in enumerate(attempts):
+                ydl_opts = build_ydl_options(
+                    mode,
+                    unique_prefix,
+                    cookie_file=attempt_cookie,
+                    player_clients=attempt_clients,
+                )
+                try:
+                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                        info = ydl.extract_info(url, download=True)
+                    last_dl_error = None
+                    break
+                except yt_dlp.utils.DownloadError as exc:
+                    last_dl_error = exc
+                    err_msg = str(exc)
+                    if "File is larger than max-filesize" in err_msg:
+                        raise
+                    if idx + 1 < len(attempts):
+                        logger.warning(
+                            "yt-dlp attempt %d/%d failed for %s (clients=%s): %s",
+                            idx + 1,
+                            len(attempts),
+                            url,
+                            attempt_clients or "default",
+                            err_msg,
+                        )
+
+            if last_dl_error is not None:
+                raise last_dl_error
+
+            if info is None:
+                raise RuntimeError("Could not extract media information from URL.")
+
+            file_path = find_downloaded_file(unique_prefix, expected_ext)
+            if not file_path:
+                raise FileTooLargeError(
+                    "The requested file exceeds Telegram's 50MB limit or could not be saved."
+                )
+            title = info.get("title", "Downloaded Media")
 
         file_size = os.path.getsize(file_path)
         if file_size > MAX_FILE_SIZE:
@@ -706,7 +952,6 @@ def process_download(
                 f"File size ({file_size / (1024 * 1024):.1f} MB) exceeds Telegram's 50MB limit."
             )
 
-        title = info.get("title", "Downloaded Media")
         safe_edit_message(
             chat_id,
             status_message_id,
@@ -1514,6 +1759,9 @@ def start_bgutil_pot_server() -> None:
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
     start_bgutil_pot_server()
+
+    if RAPIDAPI_KEY:
+        logger.info("RapidAPI YouTube downloader enabled (host=%s)", RAPIDAPI_HOST)
 
     cookie_path = get_cookie_file()
     if cookie_path:
