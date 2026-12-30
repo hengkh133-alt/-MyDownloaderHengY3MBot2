@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 from urllib.parse import parse_qsl
@@ -86,6 +87,10 @@ RAPIDAPI_KEY = os.environ.get("RAPIDAPI_KEY", "").strip()
 RAPIDAPI_HOST = (
     os.environ.get("RAPIDAPI_HOST", "").strip()
     or "ytstream-download-youtube-videos.p.rapidapi.com"
+)
+RAPIDAPI_MP3_HOST = (
+    os.environ.get("RAPIDAPI_MP3_HOST", "").strip()
+    or "youtube-mp36.p.rapidapi.com"
 )
 
 URL_REGEX = re.compile(r"https?://[^\s]+", re.IGNORECASE)
@@ -794,10 +799,99 @@ def _pick_best_audio_stream(adaptive: list[dict], muxed: list[dict]) -> Optional
     return muxed_urls[0] if muxed_urls else None
 
 
+def download_youtube_mp3_via_mp36(
+    url: str, mode: str, output_prefix: str
+) -> tuple[str, str]:
+    """Download YouTube MP3 via RapidAPI youtube-mp36 (non-IP-locked direct MP3 link)."""
+    api_key = os.environ.get("RAPIDAPI_KEY", "").strip() or RAPIDAPI_KEY
+    mp3_host = os.environ.get("RAPIDAPI_MP3_HOST", "").strip() or RAPIDAPI_MP3_HOST
+    if not api_key:
+        raise RuntimeError("RAPIDAPI_KEY is not configured.")
+
+    video_id = extract_youtube_id(url)
+    if not video_id:
+        raise RuntimeError("Not a YouTube URL.")
+
+    data: dict = {}
+    for _ in range(6):
+        resp = requests.get(
+            f"https://{mp3_host}/dl",
+            headers={
+                "X-RapidAPI-Key": api_key,
+                "X-RapidAPI-Host": mp3_host,
+            },
+            params={"id": video_id},
+            timeout=25,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        status = (data.get("status") or "").lower()
+        if status == "ok" and data.get("link"):
+            break
+        if status == "processing":
+            time.sleep(2)
+            continue
+        raise RuntimeError(f"youtube-mp36 returned status={status}: {data.get('msg')}")
+
+    link = (data.get("link") or "").strip()
+    if not link:
+        raise RuntimeError("youtube-mp36 did not return a download link.")
+
+    filesize = int(data.get("filesize") or 0)
+    if filesize > MAX_FILE_SIZE:
+        raise FileTooLargeError(
+            f"MP3 size ({filesize / (1024 * 1024):.1f} MB) exceeds 50MB limit."
+        )
+
+    title = (data.get("title") or "YouTube Audio").strip()
+    raw_mp3 = f"{output_prefix}_mp36.mp3"
+    out_mp3 = f"{output_prefix}.mp3"
+    _stream_download_url(link, raw_mp3, max_bytes=MAX_FILE_SIZE)
+
+    bitrate = _mp3_bitrate(mode)
+    if bitrate != "128" and shutil.which("ffmpeg"):
+        proc = subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-i",
+                raw_mp3,
+                "-vn",
+                "-c:a",
+                "libmp3lame",
+                "-b:a",
+                f"{bitrate}k",
+                out_mp3,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        if proc.returncode == 0 and os.path.isfile(out_mp3):
+            if os.path.getsize(out_mp3) > MAX_FILE_SIZE:
+                raise FileTooLargeError("Converted MP3 exceeds 50MB Telegram limit.")
+            return out_mp3, title
+
+    os.replace(raw_mp3, out_mp3)
+    return out_mp3, title
+
+
 def download_youtube_via_rapidapi(
     url: str, mode: str, output_prefix: str
 ) -> tuple[str, str]:
-    """Download YouTube video/MP3 using RapidAPI (YTStream) + FFmpeg."""
+    """Download YouTube video/MP3 using RapidAPI (youtube-mp36 / YTStream) + FFmpeg."""
+    if _is_audio_mode(mode):
+        try:
+            return download_youtube_mp3_via_mp36(url, mode, output_prefix)
+        except FileTooLargeError:
+            raise
+        except Exception as mp36_exc:
+            logger.warning(
+                "youtube-mp36 failed for %s (%s); trying YTStream fallback.",
+                url,
+                mp36_exc,
+            )
+
     api_key = os.environ.get("RAPIDAPI_KEY", "").strip() or RAPIDAPI_KEY
     api_host = os.environ.get("RAPIDAPI_HOST", "").strip() or RAPIDAPI_HOST
     if not api_key:
