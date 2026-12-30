@@ -3,6 +3,7 @@ import base64
 import glob
 import hashlib
 import hmac
+import html
 import io
 import json
 import logging
@@ -92,6 +93,10 @@ YOUTUBE_ID_REGEX = re.compile(
     r"(?:https?://)?(?:www\.|m\.|music\.)?"
     r"(?:youtube\.com/(?:watch\?(?:[^#\s]*&)?v=|shorts/|embed/|live/)|youtu\.be/)"
     r"([A-Za-z0-9_-]{11})",
+    re.IGNORECASE,
+)
+SPOTIFY_URL_REGEX = re.compile(
+    r"https?://(?:open\.spotify\.com/(?:intl-[a-z-]+/)?track/[A-Za-z0-9]+|spotify\.link/[A-Za-z0-9]+)",
     re.IGNORECASE,
 )
 
@@ -468,6 +473,20 @@ def build_quality_keyboard() -> types.InlineKeyboardMarkup:
     return markup
 
 
+def build_spotify_keyboard() -> types.InlineKeyboardMarkup:
+    """Build inline keyboard with MP3 bitrate options for Spotify tracks."""
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    markup.row(
+        types.InlineKeyboardButton("🎵 MP3 128k", callback_data="dl:mp3_128"),
+        types.InlineKeyboardButton("🎵 MP3 192k", callback_data="dl:mp3_192"),
+    )
+    markup.row(
+        types.InlineKeyboardButton("🎵 MP3 256k", callback_data="dl:mp3_256"),
+        types.InlineKeyboardButton("🎵 MP3 320k", callback_data="dl:mp3_320"),
+    )
+    return markup
+
+
 def build_ai_submenu_keyboard() -> types.InlineKeyboardMarkup:
     """Build inline sub-menu for AI Chat & Translate modes."""
     markup = types.InlineKeyboardMarkup(row_width=1)
@@ -632,6 +651,93 @@ def extract_youtube_id(url: str) -> Optional[str]:
     """Extract the 11-character YouTube video ID from a URL, or return None."""
     match = YOUTUBE_ID_REGEX.search(url or "")
     return match.group(1) if match else None
+
+
+def is_spotify_url(url: str) -> bool:
+    """Return True when the URL is a supported Spotify track link."""
+    return bool(SPOTIFY_URL_REGEX.search(url or ""))
+
+
+def _fetch_spotify_track_info(spotify_url: str) -> tuple[str, str]:
+    """Fetch (title, artist) metadata from a public Spotify track page / oEmbed."""
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        )
+    }
+    title = ""
+    artist = ""
+    try:
+        resp = requests.get(spotify_url, headers=headers, allow_redirects=True, timeout=15)
+        if resp.status_code == 200:
+            m_title = re.search(
+                r'<meta[^>]+property="og:title"[^>]+content="([^"]+)"', resp.text
+            ) or re.search(
+                r'<meta[^>]+content="([^"]+)"[^>]+property="og:title"', resp.text
+            )
+            m_desc = re.search(
+                r'<meta[^>]+property="og:description"[^>]+content="([^"]+)"', resp.text
+            ) or re.search(
+                r'<meta[^>]+content="([^"]+)"[^>]+property="og:description"', resp.text
+            )
+            if m_title:
+                title = html.unescape(m_title.group(1)).strip()
+            if m_desc:
+                desc = html.unescape(m_desc.group(1)).strip()
+                artist = desc.split("·")[0].strip()
+    except Exception as exc:
+        logger.warning("Spotify page fetch failed for %s: %s", spotify_url, exc)
+
+    if not title:
+        oembed = requests.get(
+            "https://open.spotify.com/oembed",
+            params={"url": spotify_url},
+            headers=headers,
+            timeout=10,
+        )
+        oembed.raise_for_status()
+        title = (oembed.json().get("title") or "").strip()
+
+    if not title:
+        raise RuntimeError("Could not read Spotify track title.")
+    return title, artist
+
+
+def resolve_spotify_to_youtube(spotify_url: str) -> tuple[str, str]:
+    """Resolve a Spotify track URL to a matching YouTube URL and display title."""
+    title, artist = _fetch_spotify_track_info(spotify_url)
+    display_title = f"{artist} - {title}" if artist else title
+    query = f"{title} {artist} audio".strip()
+
+    video_id: Optional[str] = None
+    try:
+        with yt_dlp.YoutubeDL(
+            {"quiet": True, "extract_flat": True, "noplaylist": True, "socket_timeout": 15}
+        ) as ydl:
+            info = ydl.extract_info(f"ytsearch1:{query}", download=False)
+            entries = (info or {}).get("entries") or []
+            if entries and entries[0].get("id"):
+                video_id = entries[0]["id"]
+    except Exception as exc:
+        logger.warning("ytsearch1 failed for Spotify query %r: %s", query, exc)
+
+    if not video_id:
+        resp = requests.get(
+            "https://www.youtube.com/results",
+            params={"search_query": query},
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=15,
+        )
+        if resp.status_code == 200:
+            m = re.search(r'"videoId":"([A-Za-z0-9_-]{11})"', resp.text)
+            if m:
+                video_id = m.group(1)
+
+    if not video_id:
+        raise RuntimeError(f"Could not find YouTube match for Spotify track: {display_title}")
+
+    return f"https://www.youtube.com/watch?v={video_id}", display_title
 
 
 def _stream_download_url(stream_url: str, dest_path: str, max_bytes: int) -> int:
@@ -857,6 +963,10 @@ def process_download(
 ) -> None:
     """Download media with yt-dlp, enforce 50MB limit, send to user, and clean up."""
     unique_prefix = f"download_{chat_id}_{status_message_id}"
+    spotify_title_override: Optional[str] = None
+    if is_spotify_url(url):
+        if not _is_audio_mode(mode):
+            mode = "mp3_192"
     expected_ext = "mp3" if _is_audio_mode(mode) else "mp4"
     cookie_file = get_cookie_file(f"{unique_prefix}_cookies.txt")
 
@@ -871,6 +981,15 @@ def process_download(
         attempts.append((None, ["mweb"]))
 
     try:
+        if is_spotify_url(url):
+            safe_edit_message(
+                chat_id,
+                status_message_id,
+                "🎧 <b>កំពុងស្វែងរកបទចម្រៀង Spotify...</b>",
+            )
+            url, spotify_title_override = resolve_spotify_to_youtube(url)
+            logger.info("Resolved Spotify track to %s (%s)", url, spotify_title_override)
+
         safe_edit_message(
             chat_id,
             status_message_id,
@@ -878,12 +997,13 @@ def process_download(
         )
 
         file_path: Optional[str] = None
-        title: str = "Downloaded Media"
+        title: str = spotify_title_override or "Downloaded Media"
 
         rapidapi_key = os.environ.get("RAPIDAPI_KEY", "").strip() or RAPIDAPI_KEY
         if rapidapi_key and extract_youtube_id(url):
             try:
-                file_path, title = download_youtube_via_rapidapi(url, mode, unique_prefix)
+                file_path, rapid_title = download_youtube_via_rapidapi(url, mode, unique_prefix)
+                title = spotify_title_override or rapid_title
                 logger.info("Downloaded YouTube media via RapidAPI for chat_id=%s", chat_id)
             except FileTooLargeError:
                 raise
@@ -944,7 +1064,7 @@ def process_download(
                 raise FileTooLargeError(
                     "The requested file exceeds Telegram's 50MB limit or could not be saved."
                 )
-            title = info.get("title", "Downloaded Media")
+            title = spotify_title_override or info.get("title", "Downloaded Media")
 
         file_size = os.path.getsize(file_path)
         if file_size > MAX_FILE_SIZE:
@@ -1046,11 +1166,18 @@ def prompt_video_download(message: types.Message) -> None:
         return
 
     url = match.group(0).strip()
-    sent = bot.reply_to(
-        message,
-        "🔗 <b>រកឃើញតំណភ្ជាប់!</b>\nសូមជ្រើសរើសទម្រង់ដែលអ្នកចង់បានខាងក្រោម៖",
-        reply_markup=build_quality_keyboard(),
-    )
+    if is_spotify_url(url):
+        sent = bot.reply_to(
+            message,
+            "🎧 <b>រកឃើញតំណភ្ជាប់ Spotify!</b>\nសូមជ្រើសរើសគុណភាព MP3 ដែលអ្នកចង់បានខាងក្រោម៖",
+            reply_markup=build_spotify_keyboard(),
+        )
+    else:
+        sent = bot.reply_to(
+            message,
+            "🔗 <b>រកឃើញតំណភ្ជាប់!</b>\nសូមជ្រើសរើសទម្រង់ដែលអ្នកចង់បានខាងក្រោម៖",
+            reply_markup=build_quality_keyboard(),
+        )
 
     with url_store_lock:
         url_store[(sent.chat.id, sent.message_id)] = url
@@ -1455,7 +1582,7 @@ def handle_main_menu_selection(message: types.Message) -> None:
         bot.send_message(
             chat_id,
             "🎬 <b>ទាញយកវីដេអូ និងសំឡេង (Download Video/MP3)</b>\n\n"
-            "សូមផ្ញើតំណភ្ជាប់ (Link) ពី YouTube, Facebook ឬ TikTok មកកាន់ខ្ញុំ។\n"
+            "សូមផ្ញើតំណភ្ជាប់ (Link) ពី YouTube, Spotify, Facebook ឬ TikTok មកកាន់ខ្ញុំ។\n"
             "Please send a video link (<code>http://</code> or <code>https://</code>).\n\n"
             "<i>ចំណាំ៖ ទំហំឯកសារអតិបរមា 50MB។</i>",
             reply_markup=build_back_keyboard(),
