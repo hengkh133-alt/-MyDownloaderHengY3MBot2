@@ -322,6 +322,16 @@ class FileTooLargeError(Exception):
     """Raised when a downloaded or target media file exceeds Telegram's 50MB limit."""
 
 
+class DirectDownloadLink(Exception):
+    """Raised when a server IP cannot fetch a third-party link directly, so we deliver the link to the user."""
+
+    def __init__(self, url: str, title: str, is_audio: bool = True) -> None:
+        super().__init__(title)
+        self.url = url
+        self.title = title
+        self.is_audio = is_audio
+
+
 def get_user_mode(user_id: int) -> Optional[str]:
     """Return the active tool mode for a user/chat."""
     with user_state_lock:
@@ -846,7 +856,18 @@ def download_youtube_mp3_via_mp36(
     title = (data.get("title") or "YouTube Audio").strip()
     raw_mp3 = f"{output_prefix}_mp36.mp3"
     out_mp3 = f"{output_prefix}.mp3"
-    _stream_download_url(link, raw_mp3, max_bytes=MAX_FILE_SIZE)
+    try:
+        _stream_download_url(link, raw_mp3, max_bytes=MAX_FILE_SIZE)
+    except requests.HTTPError as exc:
+        status_code = exc.response.status_code if exc.response is not None else 0
+        if status_code in (403, 404):
+            logger.info(
+                "youtube-mp36 CDN blocked server IP (HTTP %s); delivering direct link for %s",
+                status_code,
+                video_id,
+            )
+            raise DirectDownloadLink(link, title, is_audio=True) from exc
+        raise
 
     bitrate = _mp3_bitrate(mode)
     if bitrate != "128" and shutil.which("ffmpeg"):
@@ -883,7 +904,7 @@ def download_youtube_via_rapidapi(
     if _is_audio_mode(mode):
         try:
             return download_youtube_mp3_via_mp36(url, mode, output_prefix)
-        except FileTooLargeError:
+        except (FileTooLargeError, DirectDownloadLink):
             raise
         except Exception as mp36_exc:
             logger.warning(
@@ -1099,7 +1120,7 @@ def process_download(
                 file_path, rapid_title = download_youtube_via_rapidapi(url, mode, unique_prefix)
                 title = spotify_title_override or rapid_title
                 logger.info("Downloaded YouTube media via RapidAPI for chat_id=%s", chat_id)
-            except FileTooLargeError:
+            except (FileTooLargeError, DirectDownloadLink):
                 raise
             except Exception as rapid_exc:
                 logger.warning(
@@ -1197,6 +1218,43 @@ def process_download(
             bot.delete_message(chat_id, status_message_id)
         except telebot.apihelper.ApiTelegramException:
             pass
+
+    except DirectDownloadLink as ddl:
+        final_title = spotify_title_override or ddl.title
+        sent_direct = False
+        if ddl.is_audio:
+            try:
+                bot.send_chat_action(chat_id, "upload_audio")
+                bot.send_audio(
+                    chat_id=chat_id,
+                    audio=ddl.url,
+                    title=final_title[:64],
+                    caption=f"🎵 <b>{telebot.util.escape(final_title)}</b> (MP3)",
+                    timeout=60,
+                )
+                sent_direct = True
+                try:
+                    bot.delete_message(chat_id, status_message_id)
+                except telebot.apihelper.ApiTelegramException:
+                    pass
+            except Exception as tg_exc:
+                logger.info("Telegram direct URL fetch declined (%s); sending download button.", tg_exc)
+
+        if not sent_direct:
+            kb = types.InlineKeyboardMarkup()
+            kb.add(
+                types.InlineKeyboardButton(
+                    "⬇️ ទាញយក MP3 ផ្ទាល់ (Download MP3)",
+                    url=ddl.url,
+                )
+            )
+            safe_edit_message(
+                chat_id,
+                status_message_id,
+                f"🎵 <b>{telebot.util.escape(final_title)}</b>\n\n"
+                "✅ <b>រួចរាល់!</b> ចុចប៊ូតុងខាងក្រោមដើម្បីទាញយកឯកសារ MP3 ផ្ទាល់ទៅកាន់ទូរស័ព្ទ/កុំព្យូទ័ររបស់អ្នក៖",
+                reply_markup=kb,
+            )
 
     except FileTooLargeError:
         logger.info("File exceeded 50MB limit for chat_id=%s, mode=%s", chat_id, mode)
